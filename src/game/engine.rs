@@ -524,7 +524,8 @@ impl Game {
         self.circles.iter().filter(|c| !c.hit && !c.missed).count()
     }
 
-    /// Human keydown / click. Note-lock: only the earliest unhit circle is hittable.
+    /// Human keydown / click. Targets the earliest unhit circle under the cursor
+    /// (no global note-lock — later stacked/nearby circles remain hittable).
     /// Too early (before hit_at − miss) → ignored. Inside miss but outside 50 → Miss.
     pub fn try_hit(&mut self, now: f64) {
         if self.save.auto_enabled {
@@ -534,21 +535,24 @@ impl Game {
         let windows = self.windows();
         let (cx, cy) = (self.cursor_x, self.cursor_y);
 
-        // Note lock: earliest unhit object only.
-        let Some(i) = self
-            .circles
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.hit && !c.missed)
-            .min_by(|(_, a), (_, b)| {
-                a.hit_at
-                    .partial_cmp(&b.hit_at)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
-        else {
-            return;
-        };
+        // Earliest-under-cursor (not global earliest-unhit).
+        let mut best: Option<usize> = None;
+        let mut best_time = f64::INFINITY;
+        for (i, c) in self.circles.iter().enumerate() {
+            if c.hit || c.missed {
+                continue;
+            }
+            let dx = cx - c.x;
+            let dy = cy - c.y;
+            if dx * dx + dy * dy > radius * radius {
+                continue;
+            }
+            if c.hit_at < best_time {
+                best_time = c.hit_at;
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { return };
 
         let hit_at = self.circles[i].hit_at;
         let delta = now - hit_at; // negative = early
@@ -556,12 +560,6 @@ impl Game {
 
         // Before the miss window opens: press does nothing.
         if delta < -windows.miss {
-            return;
-        }
-
-        let dx = cx - self.circles[i].x;
-        let dy = cy - self.circles[i].y;
-        if dx * dx + dy * dy > radius * radius {
             return;
         }
 
@@ -1208,16 +1206,30 @@ mod hit_feel_tests {
     }
 
     #[test]
-    fn note_lock_ignores_later_circle_under_cursor() {
+    fn hits_later_circle_under_cursor_without_global_note_lock() {
         let mut game = Game::new();
         game.relax_enabled = false;
         game.save.auto_enabled = false;
         game.cursor_x = 200.0;
         game.cursor_y = 200.0;
-        push_circle(&mut game, 1, 100.0, 100.0, 1000.0); // earliest, cursor not on it
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0); // earlier, not under cursor
         push_circle(&mut game, 2, 200.0, 200.0, 1100.0); // later, under cursor
         game.try_hit(1100.0);
         assert!(!game.circles[0].hit && !game.circles[0].missed);
+        assert!(game.circles[1].hit);
+    }
+
+    #[test]
+    fn prefers_earliest_among_circles_under_cursor() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        push_circle(&mut game, 2, 102.0, 100.0, 1050.0); // also under cursor, later
+        game.try_hit(1000.0);
+        assert!(game.circles[0].hit);
         assert!(!game.circles[1].hit && !game.circles[1].missed);
     }
 
