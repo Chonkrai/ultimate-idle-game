@@ -211,13 +211,26 @@ impl OsuIdleApp {
                     });
             }
             ui.add_space(12.0);
-            let relax_on = self.game.relax_enabled;
-            if pill_toggle(ui, "Relax", relax_on).clicked() {
-                let first = !self.game.save.seen_hints.relax;
-                self.game.toggle_relax();
-                if first && self.game.relax_enabled {
-                    self.show_relax_hint = true;
+            let relax_unlocked = self.game.relax_unlocked();
+            if relax_unlocked {
+                let relax_on = self.game.relax_enabled;
+                if pill_toggle(ui, "Relax", relax_on).clicked() {
+                    let first = !self.game.save.seen_hints.relax;
+                    self.game.toggle_relax();
+                    if first && self.game.relax_enabled {
+                        self.show_relax_hint = true;
+                    }
                 }
+            } else {
+                let rank = self.game.relax_unlock_rank().as_str();
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = pill_toggle(ui, "Relax", false);
+                });
+                ui.label(
+                    RichText::new(format!("Unlocks at Rank {rank}"))
+                        .size(theme::FONT_CAPTION)
+                        .color(MUTED),
+                );
             }
         });
 

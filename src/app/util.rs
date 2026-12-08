@@ -1,10 +1,18 @@
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 
 use crate::game::auto::auto_upgrade_def;
-use crate::game::balance::upgrade_def;
+use crate::game::balance::{relax_pp_mult, upgrade_def, RELAX_PP_MULT_CAP};
 use crate::game::types::{Grade, UpgradeId};
 
 pub(crate) fn upgrade_effect_blurb(id: UpgradeId, level: u32) -> String {
+    if id == UpgradeId::Relax {
+        let mult = relax_pp_mult(level);
+        return format!(
+            "Relax PP ×{:.0}% (cap ×{:.0}%)",
+            mult * 100.0,
+            RELAX_PP_MULT_CAP * 100.0
+        );
+    }
     if let Some(def) = upgrade_def(id) {
         let total = def.effect_per_level * level as f64;
         return format!(
