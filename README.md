@@ -42,10 +42,6 @@ Output lands in `release-dist/osu-idle-windows.zip`.
 
 Gameplay timing, stacking, approach, and skin layering are **ported in Rust** from osu!lazer algorithms/feel ([ppy/osu](https://github.com/ppy/osu), MIT) — not an embedded C# Framework UI.
 
-## Legacy web build
-
-The previous TypeScript + Vite client lives under `legacy/web/` for reference. Prefer the native exe.
-
 ## Controls
 
 - **Z** / **X** — hit (Relax can auto-press)
