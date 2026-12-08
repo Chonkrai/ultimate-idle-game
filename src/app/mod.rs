@@ -419,7 +419,7 @@ impl eframe::App for OsuIdleApp {
                     ui.label("Relax is on — aim with the cursor; taps are automatic.");
                     ui.label(
                         RichText::new("PP is reduced while Relax is active.")
-                            .small()
+                            .size(theme::FONT_CAPTION)
                             .color(MUTED),
                     );
                     if primary_button(ui, "Got it").clicked() {

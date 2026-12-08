@@ -1,6 +1,7 @@
 use eframe::egui;
 use egui::{Color32, RichText, Stroke, Vec2};
 
+use crate::beatmap::library::LibrarySort;
 use crate::beatmap::mirror::{download_set_to_cache, search_mirror};
 use crate::game::balance::visual_radius_osu;
 use crate::game::engine::{format_num, Game, PlayMode};
@@ -79,7 +80,7 @@ impl OsuIdleApp {
                             ui.label(
                                 RichText::new("Auto live")
                                     .strong()
-                                    .size(13.0)
+                                    .size(theme::FONT_CAPTION)
                                     .color(ACCENT),
                             );
                             ui.label(
@@ -88,12 +89,12 @@ impl OsuIdleApp {
                                     live.accuracy(),
                                     live.miss_rate()
                                 ))
-                                .small()
+                                .size(theme::FONT_CAPTION)
                                 .color(TEXT),
                             );
                             ui.label(
                                 RichText::new(format!("{:.1} PP/s", live.pps()))
-                                    .small()
+                                    .size(theme::FONT_CAPTION)
                                     .color(MUTED),
                             );
                         });
@@ -105,7 +106,7 @@ impl OsuIdleApp {
                             self.game.save.prestige_rank.as_str(),
                             self.game.collection_mult()
                         ))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                     );
                 });
@@ -165,12 +166,46 @@ impl OsuIdleApp {
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Filter").color(MUTED));
+            ui.label(
+                RichText::new("Filter")
+                    .size(theme::FONT_CAPTION)
+                    .color(MUTED),
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut self.library.filter)
-                    .desired_width(280.0)
+                    .desired_width(240.0)
                     .hint_text("artist, title, mapper, stars…"),
             );
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Sort")
+                    .size(theme::FONT_CAPTION)
+                    .color(MUTED),
+            );
+            let mut sort = self.library.sort;
+            egui::ComboBox::from_id_salt("library_sort")
+                .selected_text(sort.label())
+                .width(128.0)
+                .show_ui(ui, |ui| {
+                    for option in LibrarySort::ALL {
+                        ui.selectable_value(&mut sort, option, option.label());
+                    }
+                });
+            if sort != self.library.sort {
+                // Preserve selection across reordering by map key.
+                let selected_key = self
+                    .selected_local
+                    .and_then(|i| self.library.entries.get(i))
+                    .map(|e| e.map.key());
+                self.library.set_sort(sort);
+                self.selected_local =
+                    selected_key.and_then(|key| {
+                        self.library
+                            .entries
+                            .iter()
+                            .position(|e| e.map.key() == key)
+                    });
+            }
             ui.add_space(12.0);
             let relax_on = self.game.relax_enabled;
             if pill_toggle(ui, "Relax", relax_on).clicked() {
@@ -187,7 +222,11 @@ impl OsuIdleApp {
         } else {
             self.status.clone()
         };
-        ui.label(RichText::new(status).small().color(MUTED));
+        ui.label(
+            RichText::new(status)
+                .size(theme::FONT_CAPTION)
+                .color(MUTED),
+        );
         ui.add_space(8.0);
 
         let avail = ui.available_height();
@@ -296,7 +335,7 @@ impl OsuIdleApp {
                                                     map.star_rating,
                                                     len
                                                 ))
-                                                .small()
+                                                .size(theme::FONT_CAPTION)
                                                 .color(MUTED),
                                             );
                                             if !gate.unlocked {
@@ -306,7 +345,7 @@ impl OsuIdleApp {
                                                         gate.required_rank.as_str(),
                                                         format_num(gate.unlock_cost)
                                                     ))
-                                                    .small()
+                                                    .size(theme::FONT_CAPTION)
                                                     .color(Color32::from_rgb(251, 146, 60)),
                                                 );
                                             }
@@ -409,6 +448,7 @@ impl OsuIdleApp {
                             theme::glass_frame().stroke(stroke).show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("{} — {}", hit.artist, hit.title))
+                                        .size(theme::FONT_BODY)
                                         .strong()
                                         .color(TEXT),
                                 );
@@ -417,10 +457,10 @@ impl OsuIdleApp {
                                         "mapped by {}  ·  set {}",
                                         hit.creator, hit.set_id
                                     ))
-                                    .small()
+                                    .size(theme::FONT_CAPTION)
                                     .color(MUTED),
                                 );
-                                ui.label(RichText::new(&diff_summary).small().color(MUTED));
+                                ui.label(RichText::new(&diff_summary).size(theme::FONT_CAPTION).color(MUTED));
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     if ghost_button(ui, "Select").clicked() {
@@ -521,7 +561,7 @@ impl OsuIdleApp {
                 );
                 ui.label(
                     RichText::new("Clears and grades persist across prestige.")
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                 );
                 ui.add_space(6.0);
@@ -544,7 +584,7 @@ impl OsuIdleApp {
                             rec.best_combo,
                             format_num(rec.total_pp_from_map)
                         ))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                     );
                 }
@@ -554,7 +594,7 @@ impl OsuIdleApp {
                             "…and {} more",
                             self.game.save.map_records.len() - 12
                         ))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                     );
                 }
@@ -571,7 +611,7 @@ impl OsuIdleApp {
                 ui.label(
                     RichText::new("Auto is locked")
                         .strong()
-                        .size(16.0)
+                        .size(theme::FONT_METRIC)
                         .color(TEXT),
                 );
                 ui.label(
@@ -590,7 +630,7 @@ impl OsuIdleApp {
                     RichText::new(
                         "Auto plays maps for you (weaker than a good human). Upgrade accuracy, reliability, aim, star cap, and playlist slots.",
                     )
-                    .small()
+                    .size(theme::FONT_CAPTION)
                     .color(TEXT),
                 );
                 if ghost_button(ui, "Dismiss tip").clicked() {
@@ -636,7 +676,7 @@ impl OsuIdleApp {
                 self.game.save.auto_playlist.len(),
                 self.game.playlist_slots()
             ))
-            .small()
+            .size(theme::FONT_CAPTION)
             .color(MUTED),
         );
 
@@ -698,7 +738,7 @@ impl OsuIdleApp {
         page_subtitle(ui, "Prestige for a permanent PP multiplier.");
         ui.label(
             RichText::new("Prestige resets active upgrades but keeps collection and Auto progress.")
-                .small()
+                .size(theme::FONT_CAPTION)
                 .color(MUTED),
         );
         ui.add_space(12.0);
@@ -709,7 +749,7 @@ impl OsuIdleApp {
             ui.label(
                 RichText::new(format!("Current rank {}", info.rank.as_str()))
                     .strong()
-                    .size(22.0)
+                    .size(theme::FONT_TITLE)
                     .color(TEXT),
             );
             ui.label(
@@ -717,7 +757,7 @@ impl OsuIdleApp {
             );
             ui.label(
                 RichText::new(format!("Lifetime PP {}", format_num(info.total_pp)))
-                    .small()
+                    .size(theme::FONT_CAPTION)
                     .color(MUTED),
             );
             ui.add_space(10.0);
@@ -743,7 +783,7 @@ impl OsuIdleApp {
                 if !info.ready {
                     ui.label(
                         RichText::new("Keep earning lifetime PP to unlock the next rank.")
-                            .small()
+                            .size(theme::FONT_CAPTION)
                             .color(MUTED),
                     );
                 }
@@ -806,7 +846,7 @@ impl OsuIdleApp {
             }
             ui.label(
                 RichText::new("Positive = hit objects later relative to the song (stable-style).")
-                    .small()
+                    .size(theme::FONT_CAPTION)
                     .color(MUTED),
             );
 
@@ -840,7 +880,7 @@ impl OsuIdleApp {
             if let Some(skin) = &self.skin {
                 ui.label(
                     RichText::new(format!("Skin: {}", skin.config.name))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                 );
             }
@@ -854,7 +894,7 @@ impl OsuIdleApp {
                     },
                     self.game.scale
                 ))
-                .small()
+                .size(theme::FONT_CAPTION)
                 .color(MUTED),
             );
         });
