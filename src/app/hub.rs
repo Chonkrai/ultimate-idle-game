@@ -227,7 +227,7 @@ impl OsuIdleApp {
                     let _ = pill_toggle(ui, "Relax", false);
                 });
                 ui.label(
-                    RichText::new(format!("Unlocks at Rank {rank}"))
+                    RichText::new(format!("Unlocks at Rank {rank} + 2.5k lifetime PP"))
                         .size(theme::FONT_CAPTION)
                         .color(MUTED),
                 );

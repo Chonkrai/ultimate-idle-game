@@ -12,7 +12,7 @@ use super::balance::{
     estimate_auto_pp_per_sec, estimate_pp_per_sec, first_clear_bonus_pp, grade_clear_bonus_pp,
     hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked, is_relax_unlocked,
     judgment_base_pp, map_hit_pp_scale, map_unlock_cost, next_prestige, preempt_ms_from_ar,
-    prestige_cost, prestige_mult, relax_pp_mult, required_rank_for_stars, upgrade_cost,
+    prestige_cost, prestige_mult, relax_effectiveness, required_rank_for_stars, upgrade_cost,
     upgrade_effect, visual_radius_osu, FIXED_CS, MAX_ACTIVE_CIRCLES, PLAYFIELD_H, PLAYFIELD_W,
     RELAX_UNLOCK_RANK, UPGRADES,
 };
@@ -142,7 +142,7 @@ impl Game {
             pending = Some(summary);
         }
 
-        let relax_ok = is_relax_unlocked(save.prestige_rank);
+        let relax_ok = is_relax_unlocked(save.prestige_rank, save.total_pp_earned);
         let prefer_relax = save.prefer_relax && relax_ok;
         if save.prefer_relax && !relax_ok {
             save.prefer_relax = false;
@@ -793,7 +793,7 @@ impl Game {
 
         match source {
             HitSource::Idle => gained *= 0.85,
-            HitSource::Relax => gained *= relax_pp_mult(u.relax),
+            HitSource::Relax => gained *= relax_effectiveness(u.relax, stars),
             HitSource::Auto => gained *= auto_pp_mult(&self.save.auto_upgrades),
             HitSource::Human | HitSource::Expire => {}
         }
@@ -1112,7 +1112,7 @@ impl Game {
     }
 
     pub fn relax_unlocked(&self) -> bool {
-        is_relax_unlocked(self.save.prestige_rank)
+        is_relax_unlocked(self.save.prestige_rank, self.save.total_pp_earned)
     }
 
     pub fn relax_unlock_rank(&self) -> PrestigeRank {
