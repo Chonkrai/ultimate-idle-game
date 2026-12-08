@@ -2,18 +2,28 @@ use eframe::egui;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::game::balance::APPROACH_START_SCALE;
-use crate::game::engine::COMBO_COLORS;
 use crate::skin::SkinTextures;
 
 use super::util::ease_out;
 use super::OsuIdleApp;
 
 impl OsuIdleApp {
+    pub(crate) fn combo_colour(&self, index: usize) -> [u8; 4] {
+        self.skin
+            .as_ref()
+            .map(|s| s.combo_colour(index))
+            .unwrap_or([56, 189, 248, 255])
+    }
+
     pub(crate) fn draw_playfield(&self, painter: &egui::Painter, play: Rect, now: f64) {
         let skin = self.skin.as_ref();
         let r = self.game.visual_radius_screen();
+        // Legacy skin sprites are authored at 128×128 for OBJECT_RADIUS=64.
+        // Full texture (incl. 5px padding) maps to diameter = 2r in playfield space.
+        let sprite_diam = r * 2.0;
         let ap = self.game.approach_preempt_ms();
         let reduced = self.game.save.settings.reduced_motion;
+        let cursor_expand = skin.map(|s| s.config.cursor_expand).unwrap_or(true);
 
         let mut order: Vec<usize> = (0..self.game.circles.len()).collect();
         order.sort_by(|&a, &b| {
@@ -28,21 +38,22 @@ impl OsuIdleApp {
         for idx in order {
             let c = &self.game.circles[idx];
             let center = self.game.to_screen(c.x, c.y);
-            let combo = COMBO_COLORS[c.combo_color % COMBO_COLORS.len()];
+            let combo = self.combo_colour(c.combo_color);
 
             if c.hit || c.missed {
                 let end = if c.hit { c.hit_at } else { c.expire_at };
-                let age = ((now - end) / 280.0).clamp(0.0, 1.0) as f32;
+                let age = ((now - end) / 240.0).clamp(0.0, 1.0) as f32;
                 if age >= 1.0 {
                     continue;
                 }
-                let alpha = ((1.0 - age) * 200.0) as u8;
+                // Legacy hit animation: fade + scale to ~1.4 over ~240ms.
+                let alpha = ((1.0 - age) * 255.0) as u8;
                 let scale = if c.hit {
-                    1.0 + age * 0.25
+                    1.0 + age * 0.4
                 } else {
-                    1.0 - age * 0.15
+                    1.0 - age * 0.12
                 };
-                self.draw_circle_layers(painter, skin, center, r * scale, combo, alpha);
+                self.draw_circle_layers(painter, skin, center, sprite_diam * scale, combo, alpha);
                 continue;
             }
 
@@ -50,15 +61,21 @@ impl OsuIdleApp {
             let progress = ((now - approach_start) / ap).clamp(0.0, 1.0) as f32;
             let approach_scale = APPROACH_START_SCALE + (1.0 - APPROACH_START_SCALE) * progress;
 
-            if progress < 1.0 {
+            let fade_in = self.game.fade_in_ms().max(1.0);
+            let since_appear = (now - approach_start).max(0.0);
+            let fade_alpha = ((since_appear / fade_in).clamp(0.0, 1.0) * 255.0) as u8;
+
+            if progress < 1.0 && since_appear >= 0.0 {
                 let ar = r * approach_scale;
+                let approach_a = fade_alpha;
                 let tint = Color32::from_rgba_unmultiplied(
                     combo[0],
                     combo[1],
                     combo[2],
-                    (160.0 + progress * 70.0) as u8,
+                    approach_a,
                 );
                 if let Some(tex) = skin.and_then(|s| s.approach.as_ref()) {
+                    // Approach circle texture sized to current approach radius × 2.
                     let rect = Rect::from_center_size(center, Vec2::splat(ar * 2.0));
                     painter.image(
                         tex.id(),
@@ -71,7 +88,7 @@ impl OsuIdleApp {
                 }
             }
 
-            self.draw_circle_layers(painter, skin, center, r, combo, 255);
+            self.draw_circle_layers(painter, skin, center, sprite_diam, combo, fade_alpha);
         }
 
         for b in &self.game.bursts {
@@ -131,13 +148,34 @@ impl OsuIdleApp {
                 ((1.0 - (age - 0.65) / 0.35) * 255.0) as u8
             };
             let pos = self.game.to_screen(p.x, p.y - rise);
-            painter.text(
-                pos,
-                egui::Align2::CENTER_CENTER,
-                &p.text,
-                egui::FontId::proportional(24.0 * p.scale * pop * self.game.scale.max(0.85)),
-                Color32::from_rgba_unmultiplied(p.color[0], p.color[1], p.color[2], alpha),
-            );
+
+            // Prefer skin judgment sprites when present (hit300/100/50/0).
+            let judgment_tex = match p.text.as_str() {
+                "300" => skin.and_then(|s| s.hit300.as_ref()),
+                "100" => skin.and_then(|s| s.hit100.as_ref()),
+                "50" => skin.and_then(|s| s.hit50.as_ref()),
+                "miss" => skin.and_then(|s| s.hit0.as_ref()),
+                _ => None,
+            };
+            // (Sprites optional — BEBY pack may omit them; text fallback below.)
+            if let Some(tex) = judgment_tex {
+                let size = (r * 1.6) * p.scale * pop;
+                let rect = Rect::from_center_size(pos, Vec2::splat(size));
+                painter.image(
+                    tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                );
+            } else {
+                painter.text(
+                    pos,
+                    egui::Align2::CENTER_CENTER,
+                    &p.text,
+                    egui::FontId::proportional(24.0 * p.scale * pop * self.game.scale.max(0.85)),
+                    Color32::from_rgba_unmultiplied(p.color[0], p.color[1], p.color[2], alpha),
+                );
+            }
         }
 
         let show_cursor = self.game.cursor_in_field
@@ -151,7 +189,8 @@ impl OsuIdleApp {
                         continue;
                     }
                     let life = 1.0 - (age / 180.0) as f32;
-                    let size = (18.0 + life * 16.0) * self.game.scale / 1.5;
+                    // Trail sprite ~constant screen feel, lightly scaled with playfield.
+                    let size = (22.0 + life * 10.0) * self.game.scale.max(0.75);
                     let pos = self.game.to_screen(x, y);
                     if let Some(tex) = skin.and_then(|s| s.cursor_trail.as_ref()) {
                         let rect = Rect::from_center_size(pos, Vec2::splat(size));
@@ -163,7 +202,7 @@ impl OsuIdleApp {
                                 255,
                                 255,
                                 255,
-                                (40.0 + life * 100.0) as u8,
+                                (50.0 + life * 120.0) as u8,
                             ),
                         );
                     } else {
@@ -188,7 +227,15 @@ impl OsuIdleApp {
                 Color32::WHITE
             };
             if let Some(tex) = skin.and_then(|s| s.cursor.as_ref()) {
-                let s = if pressed { 48.0 } else { 58.0 };
+                // Base cursor ~64 osu!px diameter, scaled with playfield; expand on press if allowed.
+                let base = 64.0 * self.game.scale;
+                let s = if pressed && cursor_expand {
+                    base * 1.15
+                } else if pressed {
+                    base
+                } else {
+                    base
+                };
                 let rect = Rect::from_center_size(pos, Vec2::splat(s));
                 painter.image(
                     tex.id(),
@@ -202,7 +249,7 @@ impl OsuIdleApp {
                 } else {
                     Color32::from_rgb(250, 204, 21)
                 };
-                let rad = if pressed { 10.0 } else { 14.0 };
+                let rad = if pressed && cursor_expand { 10.0 } else { 14.0 };
                 painter.circle_stroke(pos, rad, Stroke::new(2.0_f32, color));
                 painter.circle_filled(pos, 3.0, Color32::from_rgb(253, 230, 138));
             }
@@ -216,15 +263,17 @@ impl OsuIdleApp {
         painter: &egui::Painter,
         skin: Option<&SkinTextures>,
         center: Pos2,
-        r: f32,
+        diam: f32,
         combo: [u8; 4],
         alpha: u8,
     ) {
+        // Multiplicative tint on hitcircle body (osu! convention); overlay stays white.
         let tint = Color32::from_rgba_unmultiplied(combo[0], combo[1], combo[2], alpha);
         let white = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+        let r = diam * 0.5;
 
         if let Some(tex) = skin.and_then(|s| s.hitcircle.as_ref()) {
-            let rect = Rect::from_center_size(center, Vec2::splat(r * 2.05));
+            let rect = Rect::from_center_size(center, Vec2::splat(diam));
             painter.image(
                 tex.id(),
                 rect,
@@ -253,7 +302,7 @@ impl OsuIdleApp {
         }
 
         if let Some(tex) = skin.and_then(|s| s.hitcircle_overlay.as_ref()) {
-            let rect = Rect::from_center_size(center, Vec2::splat(r * 2.2));
+            let rect = Rect::from_center_size(center, Vec2::splat(diam));
             painter.image(
                 tex.id(),
                 rect,
@@ -271,5 +320,4 @@ impl OsuIdleApp {
             );
         }
     }
-
 }
