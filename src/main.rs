@@ -6,6 +6,7 @@ mod beatmap;
 mod game;
 mod music;
 mod skin;
+mod ui;
 
 use app::OsuIdleApp;
 
