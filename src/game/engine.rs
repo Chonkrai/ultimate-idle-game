@@ -12,7 +12,7 @@ use super::balance::{
     estimate_auto_pp_per_sec, estimate_pp_per_sec, first_clear_bonus_pp, grade_clear_bonus_pp,
     hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked,
     judgment_base_pp, map_hit_pp_scale, map_unlock_cost, next_prestige, preempt_ms_from_ar,
-    prestige_cost, prestige_mult, relax_pp_mult, required_rank_for_stars, upgrade_cost,
+    prestige_cost, prestige_mult, relax_effectiveness, required_rank_for_stars, upgrade_cost,
     upgrade_effect, visual_radius_osu, FIXED_CS, MAX_ACTIVE_CIRCLES, PLAYFIELD_H, PLAYFIELD_W,
     UPGRADES,
 };
@@ -747,7 +747,7 @@ impl Game {
 
         match source {
             HitSource::Idle => gained *= 0.85,
-            HitSource::Relax => gained *= relax_pp_mult(u.relax),
+            HitSource::Relax => gained *= relax_effectiveness(u.relax, stars),
             HitSource::Auto => gained *= auto_pp_mult(&self.save.auto_upgrades),
             HitSource::Human | HitSource::Expire => {}
         }
