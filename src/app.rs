@@ -17,10 +17,10 @@ use crate::game::engine::{format_num, Game, PlayMode, COMBO_COLORS};
 use crate::game::types::{Grade, MapResults, UpgradeId};
 use crate::music::MusicPlayer;
 use crate::skin::{load_skin, SkinTextures};
-use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED, TEXT};
+use crate::ui::theme::{self, ACCENT, BG_DEEP, BG_WELL, GOLD, MUTED, TEXT, TEXT_DIM};
 use crate::ui::widgets::{
-    danger_button, ghost_button, metric_chip, nav_item, pill_toggle, primary_button, section_title,
-    upgrade_buy_row, BuyAction,
+    danger_button, display_value, ghost_button, metric_chip, nav_item, page_subtitle, page_title,
+    pill_toggle, primary_button, section_title, upgrade_buy_row, BuyAction,
 };
 
 #[derive(Clone, Debug)]
@@ -60,6 +60,7 @@ pub struct OsuIdleApp {
     status: String,
     show_relax_hint: bool,
     show_auto_hint: bool,
+    visuals_applied: bool,
 }
 
 impl Default for OsuIdleApp {
@@ -95,12 +96,17 @@ impl Default for OsuIdleApp {
             status: String::new(),
             show_relax_hint: false,
             show_auto_hint,
+            visuals_applied: false,
         }
     }
 }
 
 impl eframe::App for OsuIdleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.visuals_applied {
+            theme::apply_visuals(ctx);
+            self.visuals_applied = true;
+        }
         if self.skin.is_none() {
             self.skin = Some(load_skin(ctx));
         }
@@ -231,25 +237,22 @@ impl OsuIdleApp {
 
     fn draw_hub(&mut self, ctx: &egui::Context, now: f64) {
         egui::SidePanel::left("hub_sidebar")
-            .exact_width(220.0)
+            .exact_width(228.0)
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(12, 16, 25, 245))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(148, 163, 184, 28),
-                    ))
-                    .inner_margin(14.0),
-            )
+            .frame(theme::panel_frame())
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new("osu! Idle")
                         .strong()
-                        .size(22.0)
+                        .size(theme::FONT_TITLE)
                         .color(ACCENT),
                 );
-                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("idle · maps · auto")
+                        .size(theme::FONT_CAPTION)
+                        .color(MUTED),
+                );
+                ui.add_space(theme::SPACE_MD);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     metric_chip(ui, "PP", format_num(self.game.save.pp), true);
@@ -318,7 +321,11 @@ impl OsuIdleApp {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_DEEP).inner_margin(16.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_WELL)
+                    .inner_margin(egui::Margin::symmetric(20, 18)),
+            )
             .show(ctx, |ui| match self.hub_tab {
                 HubTab::Songs => self.draw_songs_tab(ui, ctx),
                 HubTab::Upgrades => self.draw_upgrades_tab(ui),
@@ -330,9 +337,12 @@ impl OsuIdleApp {
 
     fn draw_songs_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Song Select").color(ACCENT));
+            ui.vertical(|ui| {
+                page_title(ui, "Song Select");
+                page_subtitle(ui, "Import, browse, or download maps — then play.");
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if ghost_button(ui, "Play Endless").clicked() {
                     self.start_endless(ctx.input(|i| i.time) * 1000.0);
                 }
@@ -465,18 +475,13 @@ impl OsuIdleApp {
                             let gate = self.game.map_gate_info(&key, entry.map.star_rating);
                             let len = format_length(entry.map.length_ms);
 
-                            let stroke = if selected {
-                                Stroke::new(1.5_f32, ACCENT)
+                            let frame = if selected {
+                                theme::glass_frame_selected()
                             } else {
-                                Stroke::new(
-                                    1.0_f32,
-                                    Color32::from_rgba_unmultiplied(148, 163, 184, 40),
-                                )
+                                theme::glass_frame()
                             };
 
-                            let response = theme::glass_frame()
-                                .stroke(stroke)
-                                .show(ui, |ui| {
+                            let response = frame.show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
@@ -485,8 +490,9 @@ impl OsuIdleApp {
                                                     entry.map.display_artist(),
                                                     entry.map.display_title()
                                                 ))
+                                                .size(theme::FONT_BODY)
                                                 .strong()
-                                                .color(TEXT),
+                                                .color(if selected { TEXT } else { TEXT_DIM }),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
@@ -656,13 +662,9 @@ impl OsuIdleApp {
     }
 
     fn draw_upgrades_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Upgrades").color(ACCENT));
-        ui.label(
-            RichText::new("Spend PP to grow your endless and map performance.")
-                .small()
-                .color(MUTED),
-        );
-        ui.add_space(8.0);
+        page_title(ui, "Upgrades");
+        page_subtitle(ui, "Spend PP to grow endless and map performance.");
+        ui.add_space(theme::SPACE_MD);
 
         egui::ScrollArea::vertical()
             .id_salt("upgrades_scroll")
@@ -671,23 +673,35 @@ impl OsuIdleApp {
                 for row in self.game.upgrade_rows() {
                     theme::glass_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(row.name).strong().size(16.0).color(TEXT));
-                        ui.label(RichText::new(row.description).small().color(MUTED));
                         ui.horizontal(|ui| {
-                            metric_chip(ui, "Lv", format!("{}", row.level), false);
                             ui.label(
-                                RichText::new(upgrade_effect_blurb(row.id, row.level))
-                                    .small()
-                                    .color(ACCENT),
+                                RichText::new(row.name)
+                                    .strong()
+                                    .size(theme::FONT_METRIC)
+                                    .color(TEXT),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                metric_chip(ui, "Lv", format!("{}", row.level), true);
+                            });
                         });
-                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(row.description)
+                                .size(theme::FONT_CAPTION)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(upgrade_effect_blurb(row.id, row.level))
+                                .size(theme::FONT_CAPTION)
+                                .color(ACCENT),
+                        );
+                        ui.add_space(theme::SPACE_SM);
                         if row.maxed {
                             ui.label(RichText::new("MAX").strong().color(MUTED));
                         } else {
                             ui.label(
                                 RichText::new(format!("Cost {} PP", format_num(row.cost)))
-                                    .color(TEXT),
+                                    .size(theme::FONT_BODY)
+                                    .color(GOLD),
                             );
                             let action = upgrade_buy_row(
                                 ui,
@@ -698,7 +712,7 @@ impl OsuIdleApp {
                             self.apply_buy_action(row.id, action, false);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_SM);
                 }
 
                 ui.separator();
@@ -754,7 +768,8 @@ impl OsuIdleApp {
     }
 
     fn draw_auto_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Auto").color(ACCENT));
+        page_title(ui, "Auto");
+        page_subtitle(ui, "Idle farming — weaker than a good human clear.");
         ui.add_space(6.0);
 
         if !self.auto_unlocked() {
@@ -840,23 +855,35 @@ impl OsuIdleApp {
                 for row in self.game.auto_upgrade_rows() {
                     theme::glass_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(row.name).strong().size(16.0).color(TEXT));
-                        ui.label(RichText::new(row.description).small().color(MUTED));
                         ui.horizontal(|ui| {
-                            metric_chip(ui, "Lv", format!("{}", row.level), false);
                             ui.label(
-                                RichText::new(upgrade_effect_blurb(row.id, row.level))
-                                    .small()
-                                    .color(ACCENT),
+                                RichText::new(row.name)
+                                    .strong()
+                                    .size(theme::FONT_METRIC)
+                                    .color(TEXT),
                             );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                metric_chip(ui, "Lv", format!("{}", row.level), true);
+                            });
                         });
-                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(row.description)
+                                .size(theme::FONT_CAPTION)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(upgrade_effect_blurb(row.id, row.level))
+                                .size(theme::FONT_CAPTION)
+                                .color(ACCENT),
+                        );
+                        ui.add_space(theme::SPACE_SM);
                         if row.maxed {
                             ui.label(RichText::new("MAX").strong().color(MUTED));
                         } else {
                             ui.label(
                                 RichText::new(format!("Cost {} PP", format_num(row.cost)))
-                                    .color(TEXT),
+                                    .size(theme::FONT_BODY)
+                                    .color(GOLD),
                             );
                             let action = upgrade_buy_row(
                                 ui,
@@ -867,13 +894,14 @@ impl OsuIdleApp {
                             self.apply_buy_action(row.id, action, true);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_SM);
                 }
             });
     }
 
     fn draw_rank_tab(&mut self, ui: &mut egui::Ui, now: f64) {
-        ui.heading(RichText::new("Rank").color(ACCENT));
+        page_title(ui, "Rank");
+        page_subtitle(ui, "Prestige for a permanent PP multiplier.");
         ui.label(
             RichText::new("Prestige resets active upgrades but keeps collection and Auto progress.")
                 .small()
@@ -932,7 +960,8 @@ impl OsuIdleApp {
     }
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Settings").color(ACCENT));
+        page_title(ui, "Settings");
+        page_subtitle(ui, "Audio, motion, and local preferences.");
         ui.add_space(8.0);
 
         theme::glass_frame().show(ui, |ui| {
@@ -1044,11 +1073,21 @@ impl OsuIdleApp {
                     );
                 }
 
-                painter.rect_filled(play, 8.0, Color32::from_rgb(16, 22, 36));
+                painter.rect_filled(
+                    play,
+                    14.0,
+                    Color32::from_rgba_unmultiplied(12, 16, 24, 230),
+                );
                 painter.rect_stroke(
                     play,
-                    8.0,
-                    Stroke::new(1.5_f32, Color32::from_rgb(45, 55, 80)),
+                    14.0,
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0x00, 0xD2, 0xD2, 55)),
+                    StrokeKind::Outside,
+                );
+                painter.rect_stroke(
+                    play,
+                    14.0,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
                     StrokeKind::Inside,
                 );
 
@@ -1244,28 +1283,23 @@ impl OsuIdleApp {
 
     fn draw_results(&mut self, ctx: &egui::Context, results: &MapResults, now: f64) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_DEEP))
+            .frame(egui::Frame::new().fill(BG_WELL))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(48.0);
                     theme::glass_frame().show(ui, |ui| {
-                        ui.set_min_width(420.0);
+                        ui.set_min_width(440.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(results.grade.as_str())
-                                    .size(72.0)
-                                    .strong()
-                                    .color(grade_color(results.grade)),
-                            );
-                            ui.add_space(4.0);
+                            display_value(ui, results.grade.as_str(), grade_color(results.grade));
+                            ui.add_space(theme::SPACE_SM);
                             ui.label(
                                 RichText::new(format!("{} [{}]", results.title, results.version))
-                                    .size(22.0)
+                                    .size(theme::FONT_TITLE)
                                     .color(TEXT),
                             );
                             ui.label(
                                 RichText::new(format!("{:.2}★", results.stars))
-                                    .size(14.0)
+                                    .size(theme::FONT_CAPTION)
                                     .color(MUTED),
                             );
                             ui.add_space(14.0);

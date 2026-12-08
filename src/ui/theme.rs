@@ -1,78 +1,190 @@
-//! Design tokens for the dark-glass + teal UI.
+//! Design tokens — dark glass + cyan/teal, tuned to the UX reference.
 
-use egui::{Color32, Frame, Margin, Stroke};
+use egui::{Color32, Frame, Margin, Shadow, Stroke, Style, Visuals};
 
-/// Deep app background `#07080C`.
-pub const BG_DEEP: Color32 = Color32::from_rgb(0x07, 0x08, 0x0C);
+/// Near-black app background.
+pub const BG_DEEP: Color32 = Color32::from_rgb(0x05, 0x06, 0x09);
 
-/// Teal accent `#2DD4BF`.
-pub const ACCENT: Color32 = Color32::from_rgb(0x2D, 0xD4, 0xBF);
+/// Soft radial-feel secondary fill for content wells.
+pub const BG_WELL: Color32 = Color32::from_rgb(0x0A, 0x0C, 0x12);
 
-/// Brighter teal for hover / emphasis.
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x5E, 0xE9, 0xD5);
+/// Bright cyan-teal accent (reference glow).
+pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0xD2, 0xD2);
 
-/// Muted slate text / strokes `#94A3B8`.
+/// Hover / lit accent.
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x4A, 0xF0, 0xE8);
+
+/// Soft accent wash for selected surfaces (premultiplied).
+pub const ACCENT_GLOW: Color32 = Color32::from_rgba_premultiplied(0, 31, 31, 38);
+
+/// Outer glow ring for primary CTAs (premultiplied).
+pub const ACCENT_RING: Color32 = Color32::from_rgba_premultiplied(0, 74, 74, 90);
+
+/// Muted slate `#94A3B8`.
 pub const MUTED: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
 
-/// Softer muted for disabled controls.
-pub const MUTED_DIM: Color32 = Color32::from_rgb(0x64, 0x74, 0x8B);
+pub const MUTED_DIM: Color32 = Color32::from_rgb(0x5B, 0x6B, 0x82);
 
-/// Primary text on dark surfaces.
-pub const TEXT: Color32 = Color32::from_rgb(0xE2, 0xE8, 0xF0);
+/// Primary text.
+pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF7, 0xFB);
 
-/// Danger / destructive action.
+/// Secondary body text (slightly softer than TEXT).
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0xC8, 0xD0, 0xDC);
+
+/// Gold for PP / rewards.
+pub const GOLD: Color32 = Color32::from_rgb(0xF5, 0xC6, 0x42);
+
 pub const DANGER: Color32 = Color32::from_rgb(0xF4, 0x3F, 0x5E);
-
-/// Danger hover.
 pub const DANGER_HOVER: Color32 = Color32::from_rgb(0xFB, 0x71, 0x85);
 
-/// Semi-opaque glass fill (premultiplied ≈ unmultiplied 18,22,32 @ 210).
-pub const GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(14, 18, 26, 210);
+/// Glass fill — translucent charcoal (premultiplied).
+pub const GLASS_FILL: Color32 = Color32::from_rgba_premultiplied(18, 21, 30, 210);
 
-/// Slightly stronger panel glass (premultiplied ≈ 14,18,28 @ 230).
-pub const PANEL_FILL: Color32 = Color32::from_rgba_premultiplied(12, 16, 25, 230);
+/// Elevated glass (sidebar / modals).
+pub const PANEL_FILL: Color32 = Color32::from_rgba_premultiplied(17, 19, 28, 236);
 
-/// Play HUD glass (premultiplied ≈ 10,14,22 @ 180).
-pub const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(7, 9, 15, 180);
+pub const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(7, 10, 16, 190);
 
-/// Hairline stroke over glass (premultiplied ≈ 148,163,184 @ 48).
-pub const GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(27, 30, 34, 48);
+/// Hairline edge highlight.
+pub const GLASS_EDGE: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
 
-/// Card / surface corner radius (~18).
-pub const CARD_RADIUS: f32 = 18.0;
+/// Soft teal border.
+pub const GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(0, 23, 23, 28);
 
-/// Pill / button corner radius (fully rounded; clamps to u8 max).
+pub const CARD_RADIUS: f32 = 20.0;
 pub const PILL_RADIUS: f32 = 255.0;
-
-/// Minimum interactive control height.
 pub const MIN_BUTTON_HEIGHT: f32 = 44.0;
 
-/// Glass card / modal surface.
+/// Dense but clean spacing.
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 18.0;
+
+pub const FONT_DISPLAY: f32 = 28.0;
+pub const FONT_TITLE: f32 = 22.0;
+pub const FONT_BODY: f32 = 14.5;
+pub const FONT_CAPTION: f32 = 12.0;
+pub const FONT_METRIC: f32 = 16.0;
+
+fn soft_shadow() -> Shadow {
+    Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+    }
+}
+
+fn tight_shadow() -> Shadow {
+    Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+    }
+}
+
+/// Floating glass card with soft shadow + dual-tone edge.
 pub fn glass_frame() -> Frame {
     Frame::new()
         .fill(GLASS_FILL)
-        .stroke(Stroke::new(1.0_f32, GLASS_STROKE))
+        .stroke(Stroke::new(1.0_f32, GLASS_EDGE))
         .corner_radius(CARD_RADIUS)
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
+        .shadow(soft_shadow())
 }
 
-/// Side / content panel chrome.
+/// Selected glass (teal wash + glow stroke).
+pub fn glass_frame_selected() -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0x0E, 0x22, 0x28, 230))
+        .stroke(Stroke::new(1.5_f32, ACCENT_RING))
+        .corner_radius(CARD_RADIUS)
+        .inner_margin(Margin::same(16))
+        .shadow(Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x00, 0xD2, 0xD2, 45),
+        })
+}
+
+/// Sidebar / elevated panel.
 pub fn panel_frame() -> Frame {
     Frame::new()
         .fill(PANEL_FILL)
-        .stroke(Stroke::new(1.0_f32, GLASS_STROKE))
-        .corner_radius(CARD_RADIUS)
-        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.0_f32, GLASS_EDGE))
+        .corner_radius(0.0)
+        .inner_margin(Margin::symmetric(16, 18))
+        .shadow(Shadow {
+            offset: [6, 0],
+            blur: 22,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 100),
+        })
 }
 
-/// In-play HUD overlay chrome.
+/// In-play HUD chrome.
 pub fn play_hud_frame() -> Frame {
     Frame::new()
         .fill(HUD_FILL)
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(45, 212, 191, 40),
-        ))
-        .corner_radius(14.0)
+        .stroke(Stroke::new(1.0_f32, ACCENT_GLOW))
+        .corner_radius(16.0)
+        .inner_margin(Margin::symmetric(14, 10))
+        .shadow(tight_shadow())
+}
+
+/// Compact chip surface.
+pub fn chip_frame() -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0x14, 0x18, 0x22, 200))
+        .stroke(Stroke::new(1.0_f32, GLASS_EDGE))
+        .corner_radius(12.0)
         .inner_margin(Margin::symmetric(12, 8))
+        .shadow(tight_shadow())
+}
+
+/// Override egui defaults so panels/windows don't look stock gray.
+pub fn apply_visuals(ctx: &egui::Context) {
+    let mut visuals = Visuals::dark();
+    visuals.dark_mode = true;
+    visuals.override_text_color = Some(TEXT_DIM);
+    visuals.widgets.noninteractive.bg_fill = BG_WELL;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(0x18, 0x1C, 0x28, 200);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, GLASS_EDGE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_DIM);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(0x00, 0xD2, 0xD2, 28);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_RING);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(0x00, 0xD2, 0xD2, 48);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x00, 0xD2, 0xD2, 55);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.window_fill = PANEL_FILL;
+    visuals.window_stroke = Stroke::new(1.0_f32, GLASS_EDGE);
+    visuals.window_shadow = soft_shadow();
+    visuals.panel_fill = BG_DEEP;
+    visuals.hyperlink_color = ACCENT;
+    visuals.faint_bg_color = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 6);
+    visuals.extreme_bg_color = BG_DEEP;
+    visuals.window_corner_radius = CARD_RADIUS.into();
+    visuals.menu_corner_radius = 12.0.into();
+    visuals.widgets.noninteractive.corner_radius = 10.0.into();
+    visuals.widgets.inactive.corner_radius = 12.0.into();
+    visuals.widgets.hovered.corner_radius = 12.0.into();
+    visuals.widgets.active.corner_radius = 12.0.into();
+
+    let mut style = Style {
+        visuals,
+        ..Style::default()
+    };
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(16.0, 10.0);
+    style.spacing.window_margin = Margin::same(16);
+    style.interaction.show_tooltips_only_when_still = true;
+
+    ctx.set_style(style);
 }
