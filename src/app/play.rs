@@ -80,16 +80,13 @@ impl OsuIdleApp {
                 );
 
                 if !self.paused {
-                    // Raw pointer → osu! coords; no smoothing/lerp for human cursor.
+                    // Raw pointer → osu! coords anywhere in the window (no smoothing).
+                    // OS cursor is hidden for the whole viewport; skin cursor always follows.
                     if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                        if play.contains(pos) {
-                            let (ox, oy) = self.game.to_osu(pos);
-                            self.game.cursor_x = ox;
-                            self.game.cursor_y = oy;
-                            self.game.cursor_in_field = true;
-                        } else {
-                            self.game.cursor_in_field = false;
-                        }
+                        let (ox, oy) = self.game.to_osu(pos);
+                        self.game.cursor_x = ox;
+                        self.game.cursor_y = oy;
+                        self.game.cursor_in_field = play.contains(pos);
                     }
                     // Key / click hits are handled in App::update via poll_hit_input
                     // (high-res Instant → map clock) before the simulation step.

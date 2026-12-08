@@ -178,10 +178,9 @@ impl OsuIdleApp {
             }
         }
 
-        let show_cursor = self.game.cursor_in_field
-            || self.game.save.upgrades.autopilot > 0
-            || self.game.save.auto_enabled;
-        if show_cursor {
+        // Always draw the skin cursor/trail during play (OS cursor is hidden window-wide).
+        {
+
             if !reduced {
                 for &(x, y, t) in &self.game.cursor_trail {
                     let age = now - t;

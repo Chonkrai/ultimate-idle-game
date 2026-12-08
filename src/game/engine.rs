@@ -309,12 +309,8 @@ impl Game {
     /// `now` is audio clock ms in map mode, wall/egui ms in endless.
     pub fn update(&mut self, dt_ms: f64, now: f64) {
         self.cursor_trail.retain(|(_, _, t)| now - t < 200.0);
-        if self.cursor_in_field
-            || self.save.upgrades.autopilot > 0
-            || self.save.auto_enabled
-        {
-            self.sample_trail(now);
-        }
+        // Trail follows the skin cursor anywhere (OS cursor is hidden for the whole window).
+        self.sample_trail(now);
 
         match self.mode {
             PlayMode::Endless => self.advance_sequencer(now),

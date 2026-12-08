@@ -377,8 +377,8 @@ impl eframe::App for OsuIdleApp {
             self.tick_offset_calibrator(ctx);
         }
 
-        // Hide OS cursor over the playfield while playing (game draws skin cursor).
-        if matches!(self.screen, Screen::Playing) && self.game.cursor_in_field {
+        // Hide OS cursor for the whole window while playing — only the skin cursor/trail shows.
+        if matches!(self.screen, Screen::Playing) {
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
