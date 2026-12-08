@@ -1,6 +1,6 @@
 import type { PrestigeRank, UpgradeDef, UpgradeId } from './types';
 
-export const SAVE_VERSION = 1;
+export const SAVE_VERSION = 2;
 export const SAVE_KEY = 'osu-idle-save-v1';
 
 /** Base PP awarded for each judgment before multipliers */
@@ -11,13 +11,30 @@ export const JUDGMENT_PP: Record<'300' | '100' | '50' | 'miss', number> = {
   miss: 0,
 };
 
-/** Approach / hit window timing (ms) at baseline */
-export const BASE_APPROACH_MS = 900;
+/**
+ * Fixed OD-style judgment windows (ms). Not upgraded — AR is separate.
+ * Roughly comfortable mid OD feel.
+ */
 export const BASE_HIT_WINDOW = { perfect: 50, good: 100, ok: 150, miss: 200 };
 
-export const BASE_CIRCLE_RADIUS = 36;
-export const BASE_SPAWN_INTERVAL_MS = 1100;
-export const MAX_ACTIVE_CIRCLES = 8;
+/**
+ * Default circle radius in playfield px — noticeably larger CS feel (~CS 1–2 vs old ~CS4).
+ */
+export const BASE_CIRCLE_RADIUS = 52;
+
+/** Starting Approach Rate (osu! 0–11). Mid-high, not AR 0. */
+export const BASE_AR = 8.5;
+/** Hard cap matching osu! extended AR */
+export const MAX_AR = 11;
+/** AR gained per Approach Rate upgrade level */
+export const AR_PER_LEVEL = 0.25;
+
+/** Base tempo for the pattern sequencer */
+export const BASE_BPM = 128;
+/** BPM added per Tempo upgrade level */
+export const BPM_PER_LEVEL = 6;
+
+export const MAX_ACTIVE_CIRCLES = 14;
 export const COMBO_MULT_PER_STACK = 0.02; // +2% per combo, soft-capped via diminishing
 export const COMBO_SOFT_CAP = 50;
 
@@ -63,22 +80,31 @@ export const UPGRADES: UpgradeDef[] = [
     effectPerLevel: 0.08,
   },
   {
-    id: 'hitWindow',
-    name: 'Timing Window',
-    description: '+10% judgment windows',
+    id: 'approachRate',
+    name: 'Approach Rate',
+    description: `+${AR_PER_LEVEL} AR (faster approach; osu! 0–11)`,
     baseCost: 60,
     costGrowth: 1.55,
-    maxLevel: 20,
-    effectPerLevel: 0.1,
+    maxLevel: 10, // 8.5 → 11.0
+    effectPerLevel: AR_PER_LEVEL,
   },
   {
-    id: 'spawnRate',
-    name: 'Spawn Rate',
-    description: '+12% circle spawn speed',
+    id: 'tempo',
+    name: 'Tempo',
+    description: `+${BPM_PER_LEVEL} BPM (faster beat grid)`,
     baseCost: 80,
     costGrowth: 1.5,
     maxLevel: 30,
-    effectPerLevel: 0.12,
+    effectPerLevel: BPM_PER_LEVEL,
+  },
+  {
+    id: 'patterns',
+    name: 'Patterns',
+    description: 'Unlock bursts, triples, then streams',
+    baseCost: 120,
+    costGrowth: 1.65,
+    maxLevel: 12,
+    effectPerLevel: 1,
   },
   {
     id: 'comboBoost',
@@ -149,24 +175,34 @@ export function circleRadius(circleSizeLevel: number): number {
   return BASE_CIRCLE_RADIUS * (1 + upgradeEffect('circleSize', circleSizeLevel));
 }
 
-export function spawnInterval(spawnRateLevel: number): number {
-  const speed = 1 + upgradeEffect('spawnRate', spawnRateLevel);
-  return Math.max(280, BASE_SPAWN_INTERVAL_MS / speed);
+/** Current Approach Rate from upgrades (clamped). */
+export function approachRate(approachRateLevel: number): number {
+  return Math.min(MAX_AR, BASE_AR + upgradeEffect('approachRate', approachRateLevel));
 }
 
-export function hitWindows(hitWindowLevel: number) {
-  const scale = 1 + upgradeEffect('hitWindow', hitWindowLevel);
-  return {
-    perfect: BASE_HIT_WINDOW.perfect * scale,
-    good: BASE_HIT_WINDOW.good * scale,
-    ok: BASE_HIT_WINDOW.ok * scale,
-    miss: BASE_HIT_WINDOW.miss * scale,
-  };
+/**
+ * Standard osu! AR → preempt (ms):
+ *   AR < 5:  1200 + 600 * (5 - AR) / 5
+ *   AR ≥ 5:  1200 - 750 * (AR - 5) / 5
+ * Examples: AR5=1200, AR9=600, AR10=450, AR11=300.
+ */
+export function preemptMsFromAr(ar: number): number {
+  const a = Math.max(0, Math.min(MAX_AR, ar));
+  if (a < 5) return 1200 + (600 * (5 - a)) / 5;
+  return 1200 - (750 * (a - 5)) / 5;
 }
 
-export function approachMs(hitWindowLevel: number): number {
-  // Slightly longer approach when windows are wider so players can still see it
-  return BASE_APPROACH_MS * (1 + upgradeEffect('hitWindow', hitWindowLevel) * 0.35);
+export function approachMs(approachRateLevel: number): number {
+  return preemptMsFromAr(approachRate(approachRateLevel));
+}
+
+export function currentBpm(tempoLevel: number): number {
+  return BASE_BPM + upgradeEffect('tempo', tempoLevel);
+}
+
+/** Fixed judgment windows — independent of AR. */
+export function hitWindows() {
+  return { ...BASE_HIT_WINDOW };
 }
 
 /** Combined idle efficiency from Auto / Relax / Autopilot (capped) */
@@ -187,38 +223,40 @@ export function ppPerHitBase(ppPerHitLevel: number, prestige: PrestigeRank): num
   return JUDGMENT_PP['300'] * (1 + upgradeEffect('ppPerHit', ppPerHitLevel)) * PRESTIGE_MULT[prestige];
 }
 
-/** Estimate sustained PP/sec for idle/offline (assumes mostly 300s at current spawn) */
+/** Estimate sustained PP/sec for idle/offline from BPM + pattern density. */
 export function estimatePpPerSec(params: {
   ppPerHitLevel: number;
-  spawnRateLevel: number;
+  tempoLevel: number;
+  patternLevel: number;
   comboBoostLevel: number;
   circleSizeLevel: number;
-  hitWindowLevel: number;
+  approachRateLevel: number;
   auto: number;
   relax: number;
   autopilot: number;
   prestige: PrestigeRank;
   avgCombo: number;
 }): number {
-  const interval = spawnInterval(params.spawnRateLevel);
-  const hitsPerSec = 1000 / interval;
+  const bpm = currentBpm(params.tempoLevel);
+  // Rough notes/sec: singles ~ every 2 beats; patterns raise density
+  const density = 1 + Math.min(1.4, params.patternLevel * 0.12);
+  const hitsPerSec = ((bpm / 60) * 0.55 * density);
   const base =
     JUDGMENT_PP['300'] *
     (1 + upgradeEffect('ppPerHit', params.ppPerHitLevel)) *
     PRESTIGE_MULT[params.prestige] *
     comboMultiplier(params.avgCombo, params.comboBoostLevel);
-  // Larger circles / windows slightly raise average judgment quality for idle
-  // Idle quality is a bit lower than perfect play (timing + occasional idle misses)
+  // Larger circles help idle quality; higher AR slightly hurts (harder timing reads)
+  const ar = approachRate(params.approachRateLevel);
   const quality =
     0.72 +
-    Math.min(0.12, upgradeEffect('circleSize', params.circleSizeLevel) * 0.3) +
-    Math.min(0.08, upgradeEffect('hitWindow', params.hitWindowLevel) * 0.25);
+    Math.min(0.12, upgradeEffect('circleSize', params.circleSizeLevel) * 0.3) -
+    Math.min(0.06, Math.max(0, ar - BASE_AR) * 0.02);
   const idle = idleEfficiency({
     auto: params.auto,
     relax: params.relax,
     autopilot: params.autopilot,
   });
-  // Engagement factor: not every circle is taken at low efficiency (see idleHit)
   const engage = Math.min(1, 0.55 + idle * 0.5);
   return hitsPerSec * base * quality * idle * engage;
 }

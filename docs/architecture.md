@@ -16,8 +16,9 @@ Chosen for fast iteration with equal polish versus a Rust/WASM first pass: canva
 src/
   main.ts              Boot + expose window.__osuIdle
   game/
-    engine.ts          Simulation: spawn, hit, idle, prestige, save hooks
-    balance.ts         Numbers: costs, windows, multipliers, idle PP/sec
+    engine.ts          Simulation: sequencer, hit, idle, prestige, save hooks
+    patterns.ts        BPM grid + pattern kinds (single/burst/triple/stream)
+    balance.ts         AR→preempt, BPM, costs, fixed OD windows, idle PP/sec
     renderer.ts        Canvas draw: circles, approach, cursor/trail, FX
     state.ts           Save schema, load/persist, buy/prestige helpers
     types.ts           Shared types
@@ -31,12 +32,18 @@ public/skin/           Drop-in skin + README
 ## Runtime loop
 
 1. `requestAnimationFrame` → `update(dt)` → `draw(now)`.
-2. Spawn accumulator uses `spawnInterval(level)`; cap active circles.
-3. Approach time drives ring scale into the hitcircle; expire past miss window.
+2. `PatternSequencer` schedules notes on a BPM beat grid (offsets in beats); circles spawn when `hitAt - preempt` is reached. Cap active circles.
+3. Approach preempt from osu! AR formula drives ring scale; expire past fixed miss window (OD-style, not upgraded).
 4. Input: pointer position on canvas; Z/X (settings) or click attempts a hit on the nearest overlapping circle.
-5. Judgment from `|now - hitAt|` vs scaled windows → PP, combo, FX, hitsound.
+5. Judgment from `|now - hitAt|` vs fixed windows → PP, combo, FX, hitsound.
 6. Idle systems attempt near-window hits at stacked efficiency (Auto / Relax / Autopilot).
 7. Autosave every ~5s + on hide/unload.
+
+### Pattern model
+
+- **Tempo** upgrade raises BPM (base 128 + 6/level).
+- **Patterns** unlock: singles → bursts (2×½-beat) → triples → streams (½-beat snakes, length scales).
+- Notes snap to the beat grid; gaps of ~2 beats between patterns.
 
 ## Rendering / skins
 
@@ -73,15 +80,18 @@ Combo mult: +2%/combo (boosted by Combo Power), soft-capped after 50 with log gr
 | Id | Effect / level | Base cost | Growth | Max |
 |----|----------------|-----------|--------|-----|
 | ppPerHit | +15% PP | 25 | 1.45 | 50 |
-| circleSize | +8% radius | 40 | 1.5 | 25 |
-| hitWindow | +10% windows | 60 | 1.55 | 20 |
-| spawnRate | +12% spawn speed | 80 | 1.5 | 30 |
+| circleSize | +8% radius (base radius 52px) | 40 | 1.5 | 25 |
+| approachRate | +0.25 AR (base 8.5 → 11) | 60 | 1.55 | 10 |
+| tempo | +6 BPM (base 128) | 80 | 1.5 | 30 |
+| patterns | Unlock bursts/triples/streams | 120 | 1.65 | 12 |
 | comboBoost | +20% combo strength | 100 | 1.6 | 20 |
 | auto | 35% idle eff / lv | 500 | 2.2 | 10 |
 | relax | 25% idle eff / lv | 2K | 2.4 | 8 |
 | autopilot | 20% idle eff / lv | 8K | 2.6 | 6 |
 
-Idle efficiency stacks as `1 − Π(1 − eᵢ)`, capped at 0.92. Offline/idle PP/sec assumes mostly 300s × quality × efficiency.
+**AR → preempt (osu!):** `AR < 5 → 1200 + 600×(5−AR)/5`; `AR ≥ 5 → 1200 − 750×(AR−5)/5` (AR5=1200, AR9=600, AR10=450, AR11=300). Judgment windows stay fixed (not OD-upgraded).
+
+Idle efficiency stacks as `1 − Π(1 − eᵢ)`, capped at 0.92. Offline/idle PP/sec uses BPM × pattern density × quality × efficiency.
 
 ### Prestige (Rank Up)
 
