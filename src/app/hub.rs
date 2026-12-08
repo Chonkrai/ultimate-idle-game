@@ -1,7 +1,7 @@
 use eframe::egui;
 use egui::{Color32, RichText, Stroke, Vec2};
 
-use crate::beatmap::mirror::{download_set_to_cache, search_mirror};
+use crate::beatmap::mirror::{spawn_download, spawn_search, MirrorJobKind};
 use crate::game::balance::visual_radius_osu;
 use crate::game::engine::{format_num, Game, PlayMode};
 use crate::game::types::UpgradeId;
@@ -365,26 +365,54 @@ impl OsuIdleApp {
 
             ui.vertical(|ui| {
                 section_title(ui, "Online mirror");
+                let mirror_busy = self.mirror_job_busy();
+                let searching = self
+                    .mirror_job
+                    .as_ref()
+                    .is_some_and(|j| j.kind == MirrorJobKind::Search);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.mirror_query)
                             .desired_width(180.0)
-                            .hint_text("search query"),
+                            .hint_text("search query")
+                            .interactive(!mirror_busy),
                     );
-                    if ghost_button(ui, "Search").clicked() {
-                        match search_mirror(&self.mirror_cfg, &self.mirror_query, 20) {
-                            Ok(hits) => {
-                                self.status = format!("Mirror returned {} sets", hits.len());
-                                self.mirror_hits = hits;
-                                self.selected_mirror = None;
-                            }
-                            Err(e) => {
-                                self.status = format!("Mirror search error: {e}");
-                                self.mirror_hits.clear();
-                            }
-                        }
+                    let search_label = if searching {
+                        "Searching…"
+                    } else {
+                        "Search"
+                    };
+                    if ghost_button(ui, search_label).clicked() && !mirror_busy {
+                        self.mirror_busy_label = "Searching mirror…".into();
+                        self.status = self.mirror_busy_label.clone();
+                        self.mirror_job = Some(spawn_search(
+                            self.mirror_cfg.clone(),
+                            self.mirror_query.clone(),
+                            20,
+                        ));
+                    }
+                    if mirror_busy && ghost_button(ui, "Cancel").clicked() {
+                        self.cancel_mirror_job();
                     }
                 });
+
+                if !self.mirror_busy_label.is_empty() {
+                    ui.label(
+                        RichText::new(&self.mirror_busy_label)
+                            .small()
+                            .color(ACCENT),
+                    );
+                }
+                if let Some((received, total)) = self.mirror_download_progress {
+                    let frac = match total {
+                        Some(t) if t > 0 => (received as f32 / t as f32).clamp(0.0, 1.0),
+                        _ => ((received as f32 / (8.0 * 1024.0 * 1024.0)) % 1.0).clamp(0.05, 0.95),
+                    };
+                    let bar = egui::ProgressBar::new(frac)
+                        .desired_width(ui.available_width())
+                        .animate(total.is_none());
+                    ui.add(bar);
+                }
 
                 egui::ScrollArea::vertical()
                     .id_salt("mirror_scroll")
@@ -406,6 +434,9 @@ impl OsuIdleApp {
                                     Color32::from_rgba_unmultiplied(148, 163, 184, 40),
                                 )
                             };
+                            let downloading_this = self.mirror_job.as_ref().is_some_and(|j| {
+                                j.kind == MirrorJobKind::Download && j.set_id == Some(hit.set_id)
+                            });
                             theme::glass_frame().stroke(stroke).show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("{} — {}", hit.artist, hit.title))
@@ -426,25 +457,24 @@ impl OsuIdleApp {
                                     if ghost_button(ui, "Select").clicked() {
                                         self.selected_mirror = Some(i);
                                     }
-                                    if primary_button(ui, "Download set").clicked() {
+                                    let dl_label = if downloading_this {
+                                        "Downloading…"
+                                    } else {
+                                        "Download set"
+                                    };
+                                    if primary_button(ui, dl_label).clicked()
+                                        && !self.mirror_job_busy()
+                                    {
                                         let cache = self.library.mirror_cache_dir();
-                                        match download_set_to_cache(
-                                            &self.mirror_cfg,
+                                        self.mirror_download_progress = Some((0, None));
+                                        self.mirror_busy_label =
+                                            format!("Downloading set {}…", hit.set_id);
+                                        self.status = self.mirror_busy_label.clone();
+                                        self.mirror_job = Some(spawn_download(
+                                            self.mirror_cfg.clone(),
                                             hit.set_id,
-                                            &cache,
-                                        ) {
-                                            Ok(maps) => {
-                                                self.library.rescan();
-                                                self.status = format!(
-                                                    "Cached set {} ({} diffs)",
-                                                    hit.set_id,
-                                                    maps.len()
-                                                );
-                                            }
-                                            Err(e) => {
-                                                self.status = format!("Download failed: {e}");
-                                            }
-                                        }
+                                            cache,
+                                        ));
                                     }
                                 });
                             });

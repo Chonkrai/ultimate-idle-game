@@ -10,7 +10,9 @@ use eframe::egui;
 use egui::{RichText, TextureHandle, ViewportCommand};
 
 use crate::audio::AudioEngine;
-use crate::beatmap::mirror::{MirrorConfig, MirrorSearchHit};
+use crate::beatmap::mirror::{
+    MirrorConfig, MirrorJobEvent, MirrorJobHandle, MirrorJobKind, MirrorSearchHit,
+};
 use crate::beatmap::parse::Beatmap;
 use crate::beatmap::MapLibrary;
 use crate::game::engine::{format_num, Game, PlayMode};
@@ -91,6 +93,11 @@ pub struct OsuIdleApp {
     /// High-res anchor: Instant ↔ egui wall_ms.
     wall_anchor_instant: Instant,
     wall_anchor_ms: f64,
+    /// Background mirror search/download (never blocks egui update).
+    mirror_job: Option<MirrorJobHandle>,
+    /// Live download progress for hub UI.
+    mirror_download_progress: Option<(u64, Option<u64>)>,
+    mirror_busy_label: String,
 }
 
 impl Default for OsuIdleApp {
@@ -133,6 +140,9 @@ impl Default for OsuIdleApp {
             offset_cal: OffsetCalibrator::default(),
             wall_anchor_instant: Instant::now(),
             wall_anchor_ms: 0.0,
+            mirror_job: None,
+            mirror_download_progress: None,
+            mirror_busy_label: String::new(),
         }
     }
 }
@@ -236,6 +246,112 @@ impl OsuIdleApp {
         }
     }
 
+    fn poll_mirror_job(&mut self, ctx: &egui::Context) {
+        let (events, finished) = {
+            let Some(job) = self.mirror_job.as_ref() else {
+                return;
+            };
+            let mut events = Vec::new();
+            let mut finished = false;
+            while let Ok(ev) = job.rx.try_recv() {
+                let done = matches!(
+                    ev,
+                    MirrorJobEvent::SearchFinished(_) | MirrorJobEvent::DownloadFinished { .. }
+                );
+                events.push(ev);
+                if done {
+                    finished = true;
+                    break;
+                }
+            }
+            (events, finished)
+        };
+        for ev in events {
+            match ev {
+                MirrorJobEvent::SearchFinished(result) => {
+                    match result {
+                        Ok(hits) => {
+                            self.status = format!("Mirror returned {} sets", hits.len());
+                            self.mirror_hits = hits;
+                            self.selected_mirror = None;
+                        }
+                        Err(e) if e == "cancelled" => {
+                            self.status = "Mirror search cancelled".into();
+                        }
+                        Err(e) => {
+                            self.status = format!("Mirror search error: {e}");
+                            self.mirror_hits.clear();
+                        }
+                    }
+                    self.mirror_busy_label.clear();
+                }
+                MirrorJobEvent::DownloadProgress {
+                    received, total, ..
+                } => {
+                    self.mirror_download_progress = Some((received, total));
+                    self.mirror_busy_label = match total {
+                        Some(t) if t > 0 => {
+                            format!(
+                                "Downloading… {:.1} / {:.1} MB",
+                                received as f64 / (1024.0 * 1024.0),
+                                t as f64 / (1024.0 * 1024.0)
+                            )
+                        }
+                        _ => format!(
+                            "Downloading… {:.1} MB",
+                            received as f64 / (1024.0 * 1024.0)
+                        ),
+                    };
+                    self.status = self.mirror_busy_label.clone();
+                }
+                MirrorJobEvent::DownloadImporting { set_id } => {
+                    self.mirror_busy_label = format!("Importing set {set_id}…");
+                    self.status = self.mirror_busy_label.clone();
+                }
+                MirrorJobEvent::DownloadFinished { set_id, result } => {
+                    self.mirror_download_progress = None;
+                    self.mirror_busy_label.clear();
+                    match result {
+                        Ok(n) => {
+                            self.library.rescan();
+                            self.status = format!("Cached set {set_id} ({n} diffs)");
+                        }
+                        Err(e) if e == "cancelled" => {
+                            self.status = format!("Download of set {set_id} cancelled");
+                        }
+                        Err(e) => {
+                            self.status = format!("Download failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        if finished {
+            self.mirror_job = None;
+        } else if self.mirror_job.is_some() {
+            // Keep UI smooth while a job runs.
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn mirror_job_busy(&self) -> bool {
+        self.mirror_job.is_some()
+    }
+
+    pub(crate) fn cancel_mirror_job(&mut self) {
+        if let Some(job) = self.mirror_job.take() {
+            job.cancel();
+            // Drain so the worker can finish without blocking forever on a full channel.
+            while job.rx.try_recv().is_ok() {}
+            self.mirror_download_progress = None;
+            self.mirror_busy_label.clear();
+            self.status = match job.kind {
+                MirrorJobKind::Search => "Mirror search cancelled".into(),
+                MirrorJobKind::Download => "Download cancelled".into(),
+            };
+        }
+    }
+
     fn tick_offset_calibrator(&mut self, ctx: &egui::Context) {
         if !self.offset_cal.active {
             return;
@@ -304,6 +420,7 @@ impl eframe::App for OsuIdleApp {
         let wall_now = ctx.input(|i| i.time) * 1000.0;
         self.sync_wall_anchor(wall_now);
         self.game.window_focused = ctx.input(|i| i.focused);
+        self.poll_mirror_job(ctx);
 
         // Start delayed audio after AudioLeadIn.
         if matches!(self.screen, Screen::Playing)
@@ -339,9 +456,10 @@ impl eframe::App for OsuIdleApp {
         }
 
         if matches!(self.screen, Screen::Playing) {
+            // Esc pauses during play; Esc again resumes (pause menu also offers Quit to Hub).
             let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             if escape {
-                self.set_paused(!self.paused);
+                self.set_paused(!self.paused, wall_now);
             }
 
             if !self.paused {
