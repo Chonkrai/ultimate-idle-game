@@ -17,6 +17,10 @@ pub struct MapClock {
     audio_started: bool,
     /// Last authoritative gameplay time (ms on audio timeline).
     last_now_ms: f64,
+    /// Accumulated wall time spent paused (ms).
+    paused_total_ms: f64,
+    /// Wall time when the current pause began, if paused.
+    paused_at_wall_ms: Option<f64>,
 }
 
 impl MapClock {
@@ -26,12 +30,29 @@ impl MapClock {
             lead_in_ms: lead_in_ms.max(0.0),
             audio_started: false,
             last_now_ms: -lead_in_ms.max(0.0),
+            paused_total_ms: 0.0,
+            paused_at_wall_ms: None,
         }
     }
 
-    /// Wall elapsed since session start.
+    /// Freeze / unfreeze wall-driven lead-in so pause does not skip the timeline.
+    pub fn set_paused(&mut self, paused: bool, wall_now_ms: f64) {
+        if paused {
+            if self.paused_at_wall_ms.is_none() {
+                self.paused_at_wall_ms.replace(wall_now_ms);
+            }
+        } else if let Some(at) = self.paused_at_wall_ms.take() {
+            self.paused_total_ms += (wall_now_ms - at).max(0.0);
+        }
+    }
+
+    /// Wall elapsed since session start, excluding paused time.
     fn since_session(&self, wall_now_ms: f64) -> f64 {
-        (wall_now_ms - self.session_wall_ms).max(0.0)
+        let live_pause = self
+            .paused_at_wall_ms
+            .map(|at| (wall_now_ms - at).max(0.0))
+            .unwrap_or(0.0);
+        (wall_now_ms - self.session_wall_ms - self.paused_total_ms - live_pause).max(0.0)
     }
 
     /// Whether lead-in is done and audio should be (or stay) playing.
@@ -129,5 +150,21 @@ mod tests {
         // No sink → wall path; offset 50 → gameplay time is 50 ms earlier.
         let t = clock.now_ms(200.0, &music, 50.0);
         assert!((t - 150.0).abs() < 0.01, "got {t}");
+    }
+
+    #[test]
+    fn pause_does_not_advance_lead_in() {
+        let mut clock = MapClock::start(0.0, 1_000.0);
+        let music = MusicPlayer::new();
+        let t0 = clock.now_ms(200.0, &music, 0.0);
+        clock.set_paused(true, 200.0);
+        // 500 ms of wall while paused should not move lead-in.
+        assert!(!clock.should_start_audio(700.0));
+        clock.set_paused(false, 700.0);
+        let t1 = clock.now_ms(700.0, &music, 0.0);
+        assert!((t1 - t0).abs() < 0.01, "paused lead-in jumped: {t0} -> {t1}");
+        // After resume, another 300 ms of real time advances normally.
+        let t2 = clock.now_ms(1_000.0, &music, 0.0);
+        assert!((t2 - (t0 + 300.0)).abs() < 0.01, "got {t2} from {t0}");
     }
 }

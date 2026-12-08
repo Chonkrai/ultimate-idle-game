@@ -69,16 +69,23 @@ impl MusicPlayer {
             .unwrap_or(0.0)
     }
 
-    pub fn pause(&self) {
+    pub fn pause(&mut self) {
         if let Some(s) = &self.sink {
             s.pause();
         }
+        // Keep `playing` true so MapClock still prefers the frozen sink position
+        // rather than jumping to wall elapsed while paused.
     }
 
-    pub fn resume(&self) {
+    pub fn resume(&mut self) {
         if let Some(s) = &self.sink {
             s.play();
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_sink_paused(&self) -> bool {
+        self.sink.as_ref().map(|s| s.is_paused()).unwrap_or(false)
     }
 
     #[allow(dead_code)]
