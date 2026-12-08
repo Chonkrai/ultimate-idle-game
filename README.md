@@ -29,10 +29,15 @@ Output lands in `release-dist/osu-idle-windows.zip`.
 | Feature | Detail |
 |---------|--------|
 | Circle size | Fixed **CS 4** (`r ≈ 36.495` osu!px via wiki formula), scaled to the 512×384 playfield |
+| Timing | Fixed **OD 6** hit windows (lazer formula); presses outside the 50 window do nothing |
+| Approach | Approach circle scales **4× → 1×** into hit time |
 | Patterns | Flow-oriented singles / bursts / triples / streams / jump→stream |
 | Stacking | osu!-like stack offset + earliest-under-cursor hit (no multi-hit glitches) |
+| HUD | Playfield score / accuracy / combo; upgrades stay in the idle side panel |
 | Idle | PP, upgrades, AR, autos, prestige, JSON save under `%AppData%/osu-idle/` |
 | Skin | Drop-in PNGs/WAV in `assets/skin/` (copied beside the exe on package) |
+
+Gameplay timing, stacking, approach, and skin layering are **ported in Rust** from osu!lazer algorithms/feel ([ppy/osu](https://github.com/ppy/osu), MIT) — not an embedded C# Framework UI.
 
 ## Legacy web build
 

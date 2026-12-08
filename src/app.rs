@@ -3,7 +3,8 @@ use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::audio::AudioEngine;
 use crate::game::balance::{
-    approach_ms, approach_rate, current_bpm, visual_radius_osu, PLAYFIELD_H, PLAYFIELD_W,
+    approach_ms, approach_rate, current_bpm, visual_radius_osu, APPROACH_START_SCALE, PLAYFIELD_H,
+    PLAYFIELD_W,
 };
 use crate::game::engine::{format_num, Game, COMBO_COLORS};
 use crate::skin::{load_skin, SkinTextures};
@@ -59,7 +60,8 @@ impl eframe::App for OsuIdleApp {
         // Continuous repaint for 60fps+ playfield
         ctx.request_repaint();
 
-        egui::TopBottomPanel::top("hud")
+        // Idle chrome only — score/combo/accuracy live on the playfield (osu HUD).
+        egui::TopBottomPanel::top("idle_chrome")
             .frame(egui::Frame::new().fill(Color32::from_rgb(12, 16, 28)).inner_margin(10.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -72,22 +74,25 @@ impl eframe::App for OsuIdleApp {
                     ui.separator();
                     ui.label(
                         RichText::new(format!("{} PP", format_num(self.game.save.pp)))
-                            .size(18.0)
+                            .size(16.0)
                             .color(Color32::from_rgb(250, 204, 21)),
                     );
                     ui.label(
                         RichText::new(format!("{}/s", format_num(self.game.displayed_pps())))
-                            .size(14.0)
+                            .size(13.0)
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
                     ui.separator();
-                    ui.label(format!(
-                        "x{}  ·  Rank {}  ·  AR {:.2}  ·  {} BPM",
-                        self.game.save.combo,
-                        self.game.save.prestige_rank.as_str(),
-                        approach_rate(self.game.save.upgrades.approach_rate),
-                        current_bpm(self.game.save.upgrades.tempo) as i32
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "Rank {}  ·  AR {:.2}  ·  {} BPM",
+                            self.game.save.prestige_rank.as_str(),
+                            approach_rate(self.game.save.upgrades.approach_rate),
+                            current_bpm(self.game.save.upgrades.tempo) as i32
+                        ))
+                        .size(13.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Settings").clicked() {
                             self.show_settings = !self.show_settings;
@@ -289,7 +294,7 @@ impl eframe::App for OsuIdleApp {
                     self.game.key_pressed = false;
                 }
 
-                self.draw_playfield(&painter, now);
+                self.draw_playfield(&painter, play, now);
             });
     }
 
@@ -299,88 +304,77 @@ impl eframe::App for OsuIdleApp {
 }
 
 impl OsuIdleApp {
-    fn draw_playfield(&self, painter: &egui::Painter, now: f64) {
+    fn draw_playfield(&self, painter: &egui::Painter, play: Rect, now: f64) {
         let skin = self.skin.as_ref();
         let r = self.game.visual_radius_screen();
         let ap = approach_ms(self.game.save.upgrades.approach_rate);
         let reduced = self.game.save.settings.reduced_motion;
 
-        // Draw earlier notes first so later stack layers sit on top.
+        // Lazer-like draw order: earlier / higher stack underneath; later notes on top.
+        // Per object layers: approach → combo-tinted hitcircle → overlay.
         let mut order: Vec<usize> = (0..self.game.circles.len()).collect();
         order.sort_by(|&a, &b| {
             let ca = &self.game.circles[a];
             let cb = &self.game.circles[b];
-            // Higher stack_height = earlier note = drawn underneath
-            ca.stack_height
-                .cmp(&cb.stack_height)
-                .reverse()
-                .then(ca.hit_at.partial_cmp(&cb.hit_at).unwrap_or(std::cmp::Ordering::Equal))
+            ca.hit_at
+                .partial_cmp(&cb.hit_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(ca.stack_height.cmp(&cb.stack_height).reverse())
         });
 
         for idx in order {
             let c = &self.game.circles[idx];
+            let center = self.game.to_screen(c.x, c.y);
+            let combo = COMBO_COLORS[c.combo_color % COMBO_COLORS.len()];
+
             if c.hit || c.missed {
+                // Brief fade-out of resolved circles (judgment feel).
+                let end = if c.hit { c.hit_at } else { c.expire_at };
+                let age = ((now - end) / 280.0).clamp(0.0, 1.0) as f32;
+                if age >= 1.0 {
+                    continue;
+                }
+                let alpha = ((1.0 - age) * 200.0) as u8;
+                let scale = if c.hit {
+                    1.0 + age * 0.25
+                } else {
+                    1.0 - age * 0.15
+                };
+                self.draw_circle_layers(painter, skin, center, r * scale, combo, alpha);
                 continue;
             }
-            let center = self.game.to_screen(c.x, c.y);
+
             let approach_start = c.hit_at - ap;
             let progress = ((now - approach_start) / ap).clamp(0.0, 1.0) as f32;
-            let approach_scale = 3.2 - progress * 2.2;
+            // Lazer/stable: approach scale goes from APPROACH_START_SCALE → 1.0 at hit time.
+            let approach_scale = APPROACH_START_SCALE + (1.0 - APPROACH_START_SCALE) * progress;
 
             if progress < 1.0 {
                 let ar = r * approach_scale;
+                let tint = Color32::from_rgba_unmultiplied(
+                    combo[0],
+                    combo[1],
+                    combo[2],
+                    (160.0 + progress * 70.0) as u8,
+                );
                 if let Some(tex) = skin.and_then(|s| s.approach.as_ref()) {
                     let rect = Rect::from_center_size(center, Vec2::splat(ar * 2.0));
                     painter.image(
                         tex.id(),
                         rect,
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (180.0 + progress * 60.0) as u8),
+                        tint,
                     );
                 } else {
                     painter.circle_stroke(
                         center,
                         ar,
-                        Stroke::new(2.5_f32, Color32::from_rgb(120, 220, 255)),
+                        Stroke::new(2.5_f32, tint),
                     );
                 }
             }
 
-            let combo = COMBO_COLORS[c.combo_color % COMBO_COLORS.len()];
-            let fill = Color32::from_rgba_unmultiplied(combo[0], combo[1], combo[2], 220);
-
-            if let Some(tex) = skin.and_then(|s| s.hitcircle.as_ref()) {
-                let rect = Rect::from_center_size(center, Vec2::splat(r * 2.05));
-                painter.image(
-                    tex.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                painter.circle_filled(center, r, fill);
-                painter.circle_stroke(
-                    center,
-                    r * 0.92,
-                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 50)),
-                );
-            }
-
-            if let Some(tex) = skin.and_then(|s| s.hitcircle_overlay.as_ref()) {
-                let rect = Rect::from_center_size(center, Vec2::splat(r * 2.2));
-                painter.image(
-                    tex.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                painter.circle_stroke(
-                    center,
-                    r * 0.98,
-                    Stroke::new((r * 0.08).max(2.0), Color32::from_rgb(226, 232, 240)),
-                );
-            }
+            self.draw_circle_layers(painter, skin, center, r, combo, 255);
         }
 
         // Bursts
@@ -388,13 +382,18 @@ impl OsuIdleApp {
             let age = ((now - b.born) / b.life).clamp(0.0, 1.0) as f32;
             let t = if reduced { age } else { ease_out(age) };
             let center = self.game.to_screen(b.x, b.y);
-            let rad = b.radius * self.game.scale * (0.4 + t * 1.4);
+            let rad = b.radius * self.game.scale * (0.55 + t * 1.15);
             painter.circle_stroke(
                 center,
                 rad,
                 Stroke::new(
-                    3.0 * (1.0 - t),
-                    Color32::from_rgba_unmultiplied(b.color[0], b.color[1], b.color[2], ((1.0 - t) * 255.0) as u8),
+                    (3.2 * (1.0 - t)).max(0.5),
+                    Color32::from_rgba_unmultiplied(
+                        b.color[0],
+                        b.color[1],
+                        b.color[2],
+                        ((1.0 - t) * 230.0) as u8,
+                    ),
                 ),
             );
         }
@@ -420,23 +419,35 @@ impl OsuIdleApp {
 
         for p in &self.game.popups {
             let age = ((now - p.born) / p.life).clamp(0.0, 1.0) as f32;
-            let rise = if reduced { age * 18.0 } else { ease_out(age) * 36.0 };
-            let alpha = if age < 0.7 {
+            let rise = if reduced {
+                age * 14.0
+            } else {
+                ease_out(age) * 28.0
+            };
+            // Pop-in: oversized briefly, then settle (judgment feel).
+            let pop = if age < 0.12 {
+                1.0 + (1.0 - age / 0.12) * 0.35
+            } else {
+                1.0
+            };
+            let alpha = if age < 0.65 {
                 255
             } else {
-                ((1.0 - (age - 0.7) / 0.3) * 255.0) as u8
+                ((1.0 - (age - 0.65) / 0.35) * 255.0) as u8
             };
             let pos = self.game.to_screen(p.x, p.y - rise);
             painter.text(
                 pos,
                 egui::Align2::CENTER_CENTER,
                 &p.text,
-                egui::FontId::proportional(22.0 * p.scale),
+                egui::FontId::proportional(24.0 * p.scale * pop * self.game.scale.max(0.85)),
                 Color32::from_rgba_unmultiplied(p.color[0], p.color[1], p.color[2], alpha),
             );
         }
 
-        // Cursor trail + cursor
+        self.draw_playfield_hud(painter, play);
+
+        // Cursor trail + cursor (always on top)
         if self.game.cursor_in_field || self.game.save.upgrades.autopilot > 0 {
             if !reduced {
                 for &(x, y, t) in &self.game.cursor_trail {
@@ -482,6 +493,104 @@ impl OsuIdleApp {
             }
         }
     }
+
+    /// Skin layers: hitcircle (combo tint) → overlay (untinted). Approach drawn separately.
+    fn draw_circle_layers(
+        &self,
+        painter: &egui::Painter,
+        skin: Option<&SkinTextures>,
+        center: Pos2,
+        r: f32,
+        combo: [u8; 4],
+        alpha: u8,
+    ) {
+        let tint = Color32::from_rgba_unmultiplied(combo[0], combo[1], combo[2], alpha);
+        let white = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+
+        if let Some(tex) = skin.and_then(|s| s.hitcircle.as_ref()) {
+            let rect = Rect::from_center_size(center, Vec2::splat(r * 2.05));
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
+            );
+        } else {
+            painter.circle_filled(
+                center,
+                r,
+                Color32::from_rgba_unmultiplied(combo[0], combo[1], combo[2], ((alpha as f32) * 0.86) as u8),
+            );
+            painter.circle_stroke(
+                center,
+                r * 0.92,
+                Stroke::new(
+                    2.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha / 5),
+                ),
+            );
+        }
+
+        if let Some(tex) = skin.and_then(|s| s.hitcircle_overlay.as_ref()) {
+            let rect = Rect::from_center_size(center, Vec2::splat(r * 2.2));
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                white,
+            );
+        } else {
+            painter.circle_stroke(
+                center,
+                r * 0.98,
+                Stroke::new(
+                    (r * 0.08).max(2.0),
+                    Color32::from_rgba_unmultiplied(226, 232, 240, alpha),
+                ),
+            );
+        }
+    }
+
+    /// osu gameplay HUD on the playfield: score (PP), accuracy, combo — idle panels stay outside.
+    fn draw_playfield_hud(&self, painter: &egui::Painter, play: Rect) {
+        let pad = 14.0 * self.game.scale.max(0.75);
+        let score = format_score_digits(self.game.save.pp);
+        let acc = format!("{:.2}%", self.game.accuracy());
+        let combo = self.game.save.combo;
+
+        // Top-right: score + accuracy (lazer-ish)
+        painter.text(
+            Pos2::new(play.max.x - pad, play.min.y + pad),
+            egui::Align2::RIGHT_TOP,
+            &score,
+            egui::FontId::monospace(28.0 * self.game.scale.max(0.8)),
+            Color32::from_rgb(245, 248, 255),
+        );
+        painter.text(
+            Pos2::new(play.max.x - pad, play.min.y + pad + 32.0 * self.game.scale.max(0.8)),
+            egui::Align2::RIGHT_TOP,
+            &acc,
+            egui::FontId::proportional(16.0 * self.game.scale.max(0.8)),
+            Color32::from_rgb(186, 198, 220),
+        );
+
+        // Bottom-left: combo
+        if combo > 0 {
+            painter.text(
+                Pos2::new(play.min.x + pad, play.max.y - pad),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{combo}x"),
+                egui::FontId::proportional(36.0 * self.game.scale.max(0.8)),
+                Color32::from_rgb(255, 255, 255),
+            );
+        }
+    }
+}
+
+fn format_score_digits(pp: f64) -> String {
+    // Display lifetime-ish score feel: integer PP padded like osu score.
+    let n = pp.floor().max(0.0) as u64;
+    format!("{n:08}")
 }
 
 fn ease_out(t: f32) -> f32 {

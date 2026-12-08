@@ -33,20 +33,23 @@ pub const JUDGMENT_PP_300: f64 = 10.0;
 pub const JUDGMENT_PP_100: f64 = 5.0;
 pub const JUDGMENT_PP_50: f64 = 2.0;
 
-pub const BASE_HIT_WINDOW: HitWindow = HitWindow {
-    perfect: 50.0,
-    good: 100.0,
-    ok: 150.0,
-    miss: 200.0,
-};
-
 #[derive(Clone, Copy)]
 pub struct HitWindow {
+    /// |Δt| ≤ this → 300
     pub perfect: f64,
+    /// |Δt| ≤ this → 100
     pub good: f64,
+    /// |Δt| ≤ this → 50; outside this window a press does nothing
     pub ok: f64,
+    /// Object expires (miss) past hit_at + ok (same as HitWindow50 in lazer)
     pub miss: f64,
 }
+
+/// Fixed Overall Difficulty for hit windows (idle-friendly; still OD-formula).
+pub const FIXED_OD: f64 = 6.0;
+
+/// Approach circle starts at this scale and reaches 1.0 at hit time (lazer/stable).
+pub const APPROACH_START_SCALE: f32 = 4.0;
 
 pub const BASE_AR: f64 = 8.5;
 pub const MAX_AR: f64 = 11.0;
@@ -233,8 +236,33 @@ pub fn current_bpm(tempo_level: u32) -> f64 {
     BASE_BPM + upgrade_effect(UpgradeId::Tempo, tempo_level)
 }
 
+/// osu! / lazer OD hit windows (ms half-windows from hit time):
+/// 300 = 80 − 6·OD, 100 = 140 − 8·OD, 50 = 200 − 10·OD.
+pub fn hit_windows_for_od(od: f64) -> HitWindow {
+    let od = od.clamp(0.0, 10.0);
+    let perfect = 80.0 - 6.0 * od;
+    let good = 140.0 - 8.0 * od;
+    let ok = 200.0 - 10.0 * od;
+    HitWindow {
+        perfect,
+        good,
+        ok,
+        miss: ok,
+    }
+}
+
 pub fn hit_windows() -> HitWindow {
-    BASE_HIT_WINDOW
+    hit_windows_for_od(FIXED_OD)
+}
+
+/// Accuracy % from cumulative judgments (osu!-style weighted).
+pub fn accuracy_percent(hits300: u64, hits100: u64, hits50: u64, misses: u64) -> f64 {
+    let total = hits300 + hits100 + hits50 + misses;
+    if total == 0 {
+        return 100.0;
+    }
+    let weighted = hits300 * 300 + hits100 * 100 + hits50 * 50;
+    (weighted as f64) / (total as f64 * 300.0) * 100.0
 }
 
 pub fn idle_efficiency(u: &Upgrades) -> f64 {
@@ -294,5 +322,26 @@ mod tests {
     fn cs4_radius_matches_wiki() {
         let r = base_cs4_radius_osu();
         assert!((r - 36.495).abs() < 0.02, "got {r}");
+    }
+
+    #[test]
+    fn od6_hit_windows_match_wiki() {
+        let w = hit_windows_for_od(6.0);
+        assert!((w.perfect - 44.0).abs() < 0.01);
+        assert!((w.good - 92.0).abs() < 0.01);
+        assert!((w.ok - 140.0).abs() < 0.01);
+        assert!((w.miss - w.ok).abs() < 0.01);
+    }
+
+    #[test]
+    fn accuracy_all_300s_is_100() {
+        assert!((accuracy_percent(10, 0, 0, 0) - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn accuracy_mixed_judgments() {
+        // 1×300 + 1×100 → (300+100)/(2*300) = 66.666...
+        let a = accuracy_percent(1, 1, 0, 0);
+        assert!((a - 66.666).abs() < 0.01);
     }
 }
