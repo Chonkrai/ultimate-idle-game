@@ -214,10 +214,6 @@ pub fn visual_radius_osu() -> f32 {
     base_cs4_radius_osu()
 }
 
-pub fn hit_radius_osu(circle_size_level: u32) -> f32 {
-    visual_radius_osu() * (1.0 + upgrade_effect(UpgradeId::CircleSize, circle_size_level) as f32)
-}
-
 pub fn approach_rate(level: u32) -> f64 {
     (BASE_AR + upgrade_effect(UpgradeId::ApproachRate, level)).min(MAX_AR)
 }

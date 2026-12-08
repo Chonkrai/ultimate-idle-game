@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod beatmap;
 mod game;
+mod map_clock;
 mod music;
 mod skin;
 mod ui;

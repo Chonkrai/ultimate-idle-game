@@ -48,9 +48,6 @@ pub const HUD_FILL: Color32 = Color32::from_rgba_premultiplied(7, 10, 16, 190);
 /// Hairline edge highlight.
 pub const GLASS_EDGE: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
 
-/// Soft teal border.
-pub const GLASS_STROKE: Color32 = Color32::from_rgba_premultiplied(0, 23, 23, 28);
-
 pub const CARD_RADIUS: f32 = 20.0;
 pub const PILL_RADIUS: f32 = 255.0;
 pub const MIN_BUTTON_HEIGHT: f32 = 44.0;
@@ -59,7 +56,6 @@ pub const MIN_BUTTON_HEIGHT: f32 = 44.0;
 pub const SPACE_XS: f32 = 4.0;
 pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
-pub const SPACE_LG: f32 = 18.0;
 
 pub const FONT_DISPLAY: f32 = 28.0;
 pub const FONT_TITLE: f32 = 22.0;

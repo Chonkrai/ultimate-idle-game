@@ -45,8 +45,6 @@ pub struct MapSession {
     pub map_max_combo: u32,
     pub map_pp: f64,
     pub finished: bool,
-    /// Audio lead-in handled by delaying object times vs clock starting at 0.
-    pub clock_offset_ms: f64,
 }
 
 impl MapSession {
@@ -90,6 +88,10 @@ pub struct Game {
     rng: ThreadRng,
     pub last_hit_sound: Option<Judgment>,
     auto_hit_acc: f64,
+    /// Set by UI each frame; used to throttle disk autosave when unfocused.
+    pub window_focused: bool,
+    /// Reused scratch buffer to avoid per-frame alloc in the miss pass.
+    miss_scratch: Vec<u64>,
 }
 
 impl Game {
@@ -171,6 +173,8 @@ impl Game {
             rng: rand::thread_rng(),
             last_hit_sound: None,
             auto_hit_acc: 0.0,
+            window_focused: true,
+            miss_scratch: Vec::with_capacity(16),
         }
     }
 
@@ -270,7 +274,6 @@ impl Game {
         self.save.combo = 0;
         self.auto_live = AutoLiveStats::default();
         self.map_session = Some(MapSession {
-            clock_offset_ms: map.audio_lead_in_ms,
             map,
             object_index: 0,
             combo_color: 0,
@@ -307,19 +310,23 @@ impl Game {
         }
 
         let windows = self.windows();
-        let mut missed_ids = Vec::new();
+        self.miss_scratch.clear();
         for c in &mut self.circles {
             if c.hit || c.missed {
                 continue;
             }
             if now > c.hit_at + windows.miss {
                 c.missed = true;
-                missed_ids.push(c.id);
+                self.miss_scratch.push(c.id);
             }
         }
-        for id in missed_ids {
-            self.apply_judgment_id(id, Judgment::Miss, now, HitSource::Expire);
+        // Clone ids out so apply_judgment can borrow self mutably.
+        let missed = std::mem::take(&mut self.miss_scratch);
+        for id in &missed {
+            self.apply_judgment_id(*id, Judgment::Miss, now, HitSource::Expire);
         }
+        self.miss_scratch = missed;
+        self.miss_scratch.clear();
         self.circles.retain(|c| {
             if c.hit || c.missed {
                 now - if c.hit { c.hit_at } else { c.expire_at } < 400.0
@@ -363,8 +370,10 @@ impl Game {
         let active_rate = sum / 2.0;
         self.pp_smooth = self.pp_smooth * 0.9 + active_rate * 0.1;
 
+        // Autosave: 5s while focused, 30s when unfocused (same file format).
         self.save_acc += dt_ms;
-        if self.save_acc > 5000.0 {
+        let save_every = if self.window_focused { 5_000.0 } else { 30_000.0 };
+        if self.save_acc > save_every {
             self.save_acc = 0.0;
             persist_save(&mut self.save);
         }

@@ -69,10 +69,6 @@ impl MusicPlayer {
             .unwrap_or(0.0)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.sink.as_ref().map(|s| s.empty()).unwrap_or(true)
-    }
-
     pub fn pause(&self) {
         if let Some(s) = &self.sink {
             s.pause();

@@ -15,6 +15,7 @@ use crate::game::balance::{
 };
 use crate::game::engine::{format_num, Game, PlayMode, COMBO_COLORS};
 use crate::game::types::{Grade, MapResults, UpgradeId};
+use crate::map_clock::MapClock;
 use crate::music::MusicPlayer;
 use crate::skin::{load_skin, SkinTextures};
 use crate::ui::theme::{self, ACCENT, BG_DEEP, BG_WELL, GOLD, MUTED, TEXT, TEXT_DIM};
@@ -61,6 +62,8 @@ pub struct OsuIdleApp {
     show_relax_hint: bool,
     show_auto_hint: bool,
     visuals_applied: bool,
+    /// Active only in map play; drives audio-synced gameplay time.
+    map_clock: Option<MapClock>,
 }
 
 impl Default for OsuIdleApp {
@@ -97,6 +100,7 @@ impl Default for OsuIdleApp {
             show_relax_hint: false,
             show_auto_hint,
             visuals_applied: false,
+            map_clock: None,
         }
     }
 }
@@ -112,9 +116,46 @@ impl eframe::App for OsuIdleApp {
         }
 
         let wall_now = ctx.input(|i| i.time) * 1000.0;
+        self.game.window_focused = ctx.input(|i| i.focused);
+
+        // Start delayed audio after AudioLeadIn.
+        if matches!(self.screen, Screen::Playing)
+            && self.game.mode == PlayMode::Map
+            && !self.paused
+        {
+            if let Some(clock) = self.map_clock.as_mut() {
+                if clock.should_start_audio(wall_now) {
+                    if let Some(map) = self.retry_map.as_ref() {
+                        match self.music.play_file(&map.audio_path()) {
+                            Ok(()) => {
+                                self.music.set_volume(self.game.save.settings.music_volume);
+                                clock.mark_audio_started();
+                                self.last_time = 0.0;
+                            }
+                            Err(e) => {
+                                // Fall back: mark started and run on wall timeline.
+                                self.status = format!("Audio: {e}");
+                                clock.mark_audio_started();
+                                self.last_time = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let now = match self.screen {
-            Screen::Playing if self.game.mode == PlayMode::Map && !self.paused => {
-                self.music.position_ms()
+            Screen::Playing if self.game.mode == PlayMode::Map => {
+                if self.paused {
+                    self.map_clock
+                        .as_ref()
+                        .map(|c| c.last_now_ms())
+                        .unwrap_or(self.last_time)
+                } else if let Some(clock) = self.map_clock.as_mut() {
+                    clock.now_ms(wall_now, &self.music)
+                } else {
+                    self.music.position_ms()
+                }
             }
             _ => wall_now,
         };
@@ -132,7 +173,8 @@ impl eframe::App for OsuIdleApp {
             }
 
             if !self.paused {
-                let dt = (now - self.last_time).clamp(0.0, 100.0);
+                // Absolute audio timeline — allow larger catch-up after stalls, still capped.
+                let dt = (now - self.last_time).clamp(0.0, 250.0);
                 self.last_time = now;
                 self.game.update(dt, now);
 
@@ -142,6 +184,7 @@ impl eframe::App for OsuIdleApp {
 
                 if let Some(results) = self.game.take_results() {
                     self.music.stop();
+                    self.map_clock = None;
                     self.bg_texture = None;
                     self.paused = false;
                     self.screen = Screen::Results(results);
@@ -230,7 +273,11 @@ impl OsuIdleApp {
         } else {
             self.music.resume();
             if self.game.mode == PlayMode::Map {
-                self.last_time = self.music.position_ms();
+                self.last_time = self
+                    .map_clock
+                    .as_ref()
+                    .map(|c| c.last_now_ms())
+                    .unwrap_or_else(|| self.music.position_ms());
             }
         }
     }
@@ -1373,23 +1420,46 @@ impl OsuIdleApp {
         if let Some(path) = map.background_path() {
             self.bg_texture = load_background_texture(ctx, &path);
         }
-        match self.music.play_file(&map.audio_path()) {
-            Ok(()) => {}
-            Err(e) => {
-                self.status = format!("Audio: {e}");
-            }
-        }
+        // Stop any previous track; audio starts after AudioLeadIn via map_clock.
+        self.music.stop();
         self.music
             .set_volume(self.game.save.settings.music_volume);
+
+        let wall_now = ctx.input(|i| i.time) * 1000.0;
+        let lead_in = map.audio_lead_in_ms.max(0.0);
+        self.map_clock = Some(MapClock::start(wall_now, lead_in));
         self.retry_map = Some(map.clone());
         self.game.start_map(map);
-        self.last_time = self.music.position_ms();
+        // Timeline starts at -lead_in (0 when lead_in is 0).
+        self.last_time = -lead_in;
         self.paused = false;
         self.screen = Screen::Playing;
+
+        // Lead-in 0 → start audio immediately on this frame path.
+        if lead_in <= 0.0 {
+            if let Some(map) = self.retry_map.as_ref() {
+                match self.music.play_file(&map.audio_path()) {
+                    Ok(()) => {
+                        if let Some(c) = self.map_clock.as_mut() {
+                            c.mark_audio_started();
+                        }
+                        self.last_time = 0.0;
+                    }
+                    Err(e) => {
+                        self.status = format!("Audio: {e}");
+                        if let Some(c) = self.map_clock.as_mut() {
+                            c.mark_audio_started();
+                        }
+                        self.last_time = 0.0;
+                    }
+                }
+            }
+        }
     }
 
     fn start_endless(&mut self, now: f64) {
         self.music.stop();
+        self.map_clock = None;
         self.bg_texture = None;
         self.retry_map = None;
         self.game.stop_map_to_endless(now);
@@ -1400,6 +1470,7 @@ impl OsuIdleApp {
 
     fn return_to_hub(&mut self, now: f64) {
         self.music.stop();
+        self.map_clock = None;
         self.bg_texture = None;
         self.game.stop_map_to_endless(now);
         self.paused = false;

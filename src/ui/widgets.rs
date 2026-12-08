@@ -5,9 +5,9 @@ use egui::{
 };
 
 use super::theme::{
-    self, ACCENT, ACCENT_GLOW, ACCENT_HOVER, ACCENT_RING, DANGER, DANGER_HOVER, FONT_BODY,
-    FONT_CAPTION, FONT_DISPLAY, FONT_METRIC, FONT_TITLE, GOLD, MIN_BUTTON_HEIGHT, MUTED, MUTED_DIM,
-    PILL_RADIUS, TEXT, TEXT_DIM,
+    self, ACCENT, ACCENT_GLOW, ACCENT_HOVER, ACCENT_RING, DANGER, DANGER_HOVER, FONT_CAPTION,
+    FONT_DISPLAY, FONT_METRIC, FONT_TITLE, GOLD, MIN_BUTTON_HEIGHT, MUTED, MUTED_DIM, PILL_RADIUS,
+    TEXT, TEXT_DIM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -300,10 +300,6 @@ pub fn display_value(ui: &mut Ui, text: impl Into<String>, color: Color32) {
             .strong()
             .color(color),
     );
-}
-
-pub fn body_text(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(FONT_BODY).color(TEXT_DIM));
 }
 
 pub fn upgrade_buy_row(ui: &mut Ui, can_x1: bool, can_x10: bool, can_max: bool) -> BuyAction {

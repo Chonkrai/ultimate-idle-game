@@ -7,6 +7,8 @@ use super::parse::Beatmap;
 #[derive(Clone, Debug)]
 pub struct BeatmapEntry {
     pub map: Beatmap,
+    /// Import origin (library bookkeeping; UI may ignore).
+    #[allow(dead_code)]
     pub source: MapSource,
 }
 
@@ -82,28 +84,6 @@ impl MapLibrary {
                 .then(a.map.star_rating.partial_cmp(&b.map.star_rating).unwrap_or(std::cmp::Ordering::Equal))
         });
         self.status = format!("{} difficulties in library", self.entries.len());
-    }
-
-    pub fn filtered(&self) -> Vec<&BeatmapEntry> {
-        let q = self.filter.trim().to_lowercase();
-        if q.is_empty() {
-            return self.entries.iter().collect();
-        }
-        self.entries
-            .iter()
-            .filter(|e| {
-                let hay = format!(
-                    "{} {} {} {} {}",
-                    e.map.display_artist(),
-                    e.map.display_title(),
-                    e.map.creator,
-                    e.map.version,
-                    e.map.star_rating
-                )
-                .to_lowercase();
-                hay.contains(&q)
-            })
-            .collect()
     }
 
     pub fn import_osz_file(&mut self, path: &Path) -> Result<usize, OszError> {

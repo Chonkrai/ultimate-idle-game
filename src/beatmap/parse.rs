@@ -5,6 +5,7 @@ use thiserror::Error;
 /// Parsed osu! difficulty. Sliders/spinners are converted to circles for v1
 /// (heads / spinner center). Keep `kind` so we can upgrade later.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // Several parsed fields reserved for future slider/HP UI.
 pub struct Beatmap {
     pub path: PathBuf,
     pub folder: PathBuf,
@@ -53,6 +54,8 @@ pub struct ParsedHitObject {
     pub x: f32,
     pub y: f32,
     pub time_ms: f64,
+    /// Original object kind (circles used in-game; sliders/spinners converted).
+    #[allow(dead_code)]
     pub kind: HitObjectKind,
     pub new_combo: bool,
 }

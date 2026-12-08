@@ -1,0 +1,25 @@
+# Build / package
+/target/
+/release-dist/
+*.exe
+*.pdb
+*.zip
+
+# Legacy web tree (large; reference only)
+
+# Caches & tooling
+**/node_modules/
+**/.DS_Store
+.vscode/
+.idea/
+
+# Local beatmap dumps (if dropped in-repo)
+**/*.osz
+**/maps/
+
+# Optional heavy media
+**/*.mp4
+**/*.webm
+**/*.wav
+**/*.mp3
+**/*.ogg

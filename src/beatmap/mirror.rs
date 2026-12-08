@@ -13,7 +13,9 @@ pub struct MirrorConfig {
     pub user_agent: String,
     pub search_url: String,
     pub download_url: String,
+    /// Optional set-info endpoint (forward-compat; unused at runtime today).
     #[serde(default)]
+    #[allow(dead_code)]
     pub set_info_url: String,
 }
 
@@ -63,6 +65,7 @@ pub struct MirrorSearchHit {
 pub struct MirrorDiff {
     pub version: String,
     pub stars: f64,
+    #[allow(dead_code)]
     pub mode: i32,
 }
 
