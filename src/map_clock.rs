@@ -167,4 +167,26 @@ mod tests {
         let t2 = clock.now_ms(1_000.0, &music, 0.0);
         assert!((t2 - (t0 + 300.0)).abs() < 0.01, "got {t2} from {t0}");
     }
+
+    #[test]
+    fn pause_after_audio_keeps_last_now_stable() {
+        let mut clock = MapClock::start(0.0, 0.0);
+        clock.mark_audio_started();
+        let music = MusicPlayer::new();
+        // No sink → wall path before pause.
+        let t0 = clock.now_ms(500.0, &music, 0.0);
+        assert!((t0 - 500.0).abs() < 0.01, "got {t0}");
+        clock.set_paused(true, 500.0);
+        // Caller freezes on last_now while paused (app path); wall still ticks.
+        assert!((clock.last_now_ms() - t0).abs() < 0.01);
+        clock.set_paused(false, 2_000.0);
+        // Resume must not include the 1500 ms pause in wall-driven time.
+        let t1 = clock.now_ms(2_000.0, &music, 0.0);
+        assert!(
+            (t1 - 500.0).abs() < 0.01,
+            "post-audio pause leaked into timeline: {t1}"
+        );
+        let t2 = clock.now_ms(2_250.0, &music, 0.0);
+        assert!((t2 - 750.0).abs() < 0.01, "got {t2}");
+    }
 }
