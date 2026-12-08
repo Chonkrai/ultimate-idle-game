@@ -11,7 +11,7 @@ export function mountShell(root: HTMLElement): {
     <header class="topbar">
       <div class="brand">
         <div class="brand-name">osu! Idle</div>
-        <div class="brand-sub">for Joshua Bugg</div>
+        <div class="brand-sub">for Chonkrai</div>
       </div>
       <div class="hud-pill" id="hud">
         <div class="hud-stat">

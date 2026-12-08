@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2021"
 description = "osu!-inspired idle / stamina practice game (native)"
 license = "MIT"
-authors = ["Joshua Bugg"]
+authors = ["Chonkrai"]
 repository = "https://github.com/Chonkrai/ultimate-idle-game"
 
 [dependencies]
