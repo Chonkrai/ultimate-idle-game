@@ -6,7 +6,7 @@ pub mod stars;
 
 // Re-exports for UI / other crates; may be unused until Song Select wires them.
 #[allow(unused_imports)]
-pub use library::{BeatmapEntry, MapLibrary};
+pub use library::{BeatmapEntry, LibrarySort, MapLibrary};
 #[allow(unused_imports)]
 pub use parse::{Beatmap, HitObjectKind, ParsedHitObject};
 #[allow(unused_imports)]

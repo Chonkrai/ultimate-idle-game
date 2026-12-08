@@ -200,21 +200,22 @@ impl OsuIdleApp {
             )
         };
 
+        let scale = self.game.scale.max(0.8);
         painter.text(
             Pos2::new(play.max.x - pad, play.min.y + pad),
             egui::Align2::RIGHT_TOP,
             &score,
-            egui::FontId::monospace(28.0 * self.game.scale.max(0.8)),
+            egui::FontId::monospace(theme::FONT_HUD_SCORE * scale),
             Color32::from_rgb(245, 248, 255),
         );
         painter.text(
             Pos2::new(
                 play.max.x - pad,
-                play.min.y + pad + 32.0 * self.game.scale.max(0.8),
+                play.min.y + pad + (theme::FONT_HUD_SCORE + 4.0) * scale,
             ),
             egui::Align2::RIGHT_TOP,
             &acc,
-            egui::FontId::proportional(16.0 * self.game.scale.max(0.8)),
+            egui::FontId::proportional(theme::FONT_HUD_ACC * scale),
             Color32::from_rgb(186, 198, 220),
         );
 
@@ -223,7 +224,7 @@ impl OsuIdleApp {
                 Pos2::new(play.min.x + pad, play.max.y - pad),
                 egui::Align2::LEFT_BOTTOM,
                 format!("{combo}x"),
-                egui::FontId::proportional(36.0 * self.game.scale.max(0.8)),
+                egui::FontId::proportional(theme::FONT_HUD_COMBO * scale),
                 Color32::from_rgb(255, 255, 255),
             );
         }
@@ -247,10 +248,13 @@ impl OsuIdleApp {
             painter.rect_filled(filled, 3.0, ACCENT);
         }
         painter.text(
-            Pos2::new(play.max.x - pad, play.max.y - pad - 18.0 * self.game.scale.max(0.8)),
+            Pos2::new(
+                play.max.x - pad,
+                play.max.y - pad - (theme::FONT_HUD_META + 4.0) * scale,
+            ),
             egui::Align2::RIGHT_BOTTOM,
             &progress_label,
-            egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+            egui::FontId::proportional(theme::FONT_HUD_META * scale),
             MUTED,
         );
 
@@ -265,7 +269,7 @@ impl OsuIdleApp {
                     session.map.version,
                     session.map.star_rating
                 ),
-                egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+                egui::FontId::proportional(theme::FONT_HUD_META * scale),
                 MUTED,
             );
         } else {
@@ -276,7 +280,7 @@ impl OsuIdleApp {
                     "Endless  ·  AR {:.2}",
                     approach_rate(self.game.save.upgrades.approach_rate)
                 ),
-                egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+                egui::FontId::proportional(theme::FONT_HUD_META * scale),
                 MUTED,
             );
         }

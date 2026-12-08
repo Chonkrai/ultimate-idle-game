@@ -1,6 +1,8 @@
 //! Design tokens — dark glass + cyan/teal, tuned to the UX reference.
 
-use egui::{Color32, Frame, Margin, Shadow, Stroke, Style, Visuals};
+use std::collections::BTreeMap;
+
+use egui::{Color32, FontFamily, FontId, Frame, Margin, Shadow, Stroke, Style, TextStyle, Visuals};
 
 /// Near-black app background.
 pub const BG_DEEP: Color32 = Color32::from_rgb(0x05, 0x06, 0x09);
@@ -57,11 +59,24 @@ pub const SPACE_XS: f32 = 4.0;
 pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
 
-pub const FONT_DISPLAY: f32 = 28.0;
-pub const FONT_TITLE: f32 = 22.0;
-pub const FONT_BODY: f32 = 14.5;
-pub const FONT_CAPTION: f32 = 12.0;
-pub const FONT_METRIC: f32 = 16.0;
+/// Grade / hero numbers — prominent but not a wall of text.
+pub const FONT_DISPLAY: f32 = 26.0;
+/// Page titles / brand.
+pub const FONT_TITLE: f32 = 20.0;
+/// Primary readable body copy across hub + results.
+pub const FONT_BODY: f32 = 15.5;
+/// Secondary labels — still readable (replaces egui `.small()`).
+pub const FONT_CAPTION: f32 = 13.5;
+/// Chip values / compact metrics.
+pub const FONT_METRIC: f32 = 17.0;
+/// Play HUD map title / progress (painter text).
+pub const FONT_HUD_META: f32 = 14.0;
+/// Play HUD accuracy line.
+pub const FONT_HUD_ACC: f32 = 15.5;
+/// Play HUD score digits.
+pub const FONT_HUD_SCORE: f32 = 26.0;
+/// Play HUD combo.
+pub const FONT_HUD_COMBO: f32 = 32.0;
 
 fn soft_shadow() -> Shadow {
     Shadow {
@@ -181,6 +196,30 @@ pub fn apply_visuals(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(16.0, 10.0);
     style.spacing.window_margin = Margin::same(16);
     style.interaction.show_tooltips_only_when_still = true;
+
+    // Consistent readable defaults for unlabeled / widget text (sliders, checkboxes, etc.).
+    let mut text_styles = BTreeMap::new();
+    text_styles.insert(
+        TextStyle::Small,
+        FontId::new(FONT_CAPTION, FontFamily::Proportional),
+    );
+    text_styles.insert(
+        TextStyle::Body,
+        FontId::new(FONT_BODY, FontFamily::Proportional),
+    );
+    text_styles.insert(
+        TextStyle::Button,
+        FontId::new(FONT_BODY, FontFamily::Proportional),
+    );
+    text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(FONT_TITLE, FontFamily::Proportional),
+    );
+    text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(FONT_BODY, FontFamily::Monospace),
+    );
+    style.text_styles = text_styles;
 
     ctx.set_style(style);
 }
