@@ -12,9 +12,45 @@ pub const FIXED_CS: f32 = 4.0;
 /// Inset fraction when fitting the 512×384 playfield into the window.
 pub const PLAYFIELD_MARGIN_FRAC: f32 = 0.08;
 
+/// Skin cursor diameter in osu!pixels (stable-style; independent of CS).
+pub const CURSOR_DIAMETER_OSU: f32 = 64.0;
+
+/// CursorExpand press pulse (only when skin.ini allows it).
+pub const CURSOR_EXPAND_FACTOR: f32 = 1.15;
+
+/// Hard cap: cursor may never exceed this fraction of the playfield's short side.
+/// Prevents a yellow-skin cursor from washing the whole window if scale units go wrong.
+pub const CURSOR_MAX_PLAYFIELD_FRAC: f32 = 0.22;
+
 /// osu! stable: r = 54.4 − 4.48 × CS (osu!pixels)
 pub fn cs_radius_osu(cs: f32) -> f32 {
     54.4 - 4.48 * cs
+}
+
+/// Screen-pixel diameter for the skin cursor.
+///
+/// Always `CURSOR_DIAMETER_OSU × playfield_scale`, with optional CursorExpand pulse,
+/// then clamped so a mis-scaled playfield cannot blow the sprite up to window size
+/// (BEBY Yellow Cursor's opaque core would otherwise read as a solid neon wash).
+pub fn cursor_diameter_screen(
+    playfield_scale: f32,
+    play_short_side: f32,
+    pressed: bool,
+    cursor_expand: bool,
+) -> f32 {
+    let scale = playfield_scale.max(0.0);
+    let mut d = CURSOR_DIAMETER_OSU * scale;
+    if pressed && cursor_expand {
+        d *= CURSOR_EXPAND_FACTOR;
+    }
+    let max_d = (play_short_side * CURSOR_MAX_PLAYFIELD_FRAC).max(8.0);
+    d.clamp(8.0, max_d)
+}
+
+/// Trail sprite diameter derived from the cursor diameter (osu!-ish soft follow).
+pub fn cursor_trail_diameter_screen(cursor_diameter: f32, life: f32) -> f32 {
+    let life = life.clamp(0.0, 1.0);
+    (cursor_diameter * (0.28 + 0.22 * life)).max(4.0)
 }
 
 /// CS4 radius in osu!pixels = 36.48
@@ -504,5 +540,34 @@ mod tests {
         assert!((collection_multiplier(&records) - 1.01).abs() < 1e-9);
         assert!((relax_pp_mult(0) - 0.5).abs() < 1e-9);
         assert!(relax_pp_mult(20) <= 0.85 + 1e-9);
+    }
+
+    #[test]
+    fn cursor_diameter_is_64_osu_times_scale() {
+        // Typical ~1280×800 window → scale ≈ 1.7–2.1; cursor stays ~hitcircle-sized.
+        let play_short = 512.0 * 2.0; // screen px short side of playfield at scale 2
+        let d = cursor_diameter_screen(2.0, play_short, false, false);
+        assert!((d - 128.0).abs() < 0.01);
+
+        // CursorExpand only pulses on press.
+        let idle = cursor_diameter_screen(2.0, play_short, false, true);
+        let pressed = cursor_diameter_screen(2.0, play_short, true, true);
+        let pressed_locked = cursor_diameter_screen(2.0, play_short, true, false);
+        assert!((idle - 128.0).abs() < 0.01);
+        assert!((pressed - 128.0 * CURSOR_EXPAND_FACTOR).abs() < 0.01);
+        assert!((pressed_locked - 128.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cursor_diameter_never_washes_playfield() {
+        // Even with an absurd playfield_scale, hard-cap to a fraction of the playfield.
+        let play_short = 900.0;
+        let d = cursor_diameter_screen(200.0, play_short, true, true);
+        assert!(d <= play_short * CURSOR_MAX_PLAYFIELD_FRAC + 0.01);
+        assert!(d >= 8.0);
+
+        let trail = cursor_trail_diameter_screen(d, 1.0);
+        assert!(trail < d);
+        assert!(trail >= 4.0);
     }
 }

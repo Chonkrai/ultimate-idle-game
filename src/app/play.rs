@@ -36,15 +36,16 @@ impl OsuIdleApp {
             .frame(egui::Frame::new().fill(BG_DEEP))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
-                self.game.set_playfield_layout(full);
+                // Allocate first, then lay out from the painter's actual rect so origin/scale
+                // match the clip space (avoids oversized sprites from mismatched coords).
+                let (response, painter) = ui.allocate_painter(full.size(), Sense::click_and_drag());
+                self.game.set_playfield_layout(response.rect);
                 let pw = PLAYFIELD_W * self.game.scale;
                 let ph = PLAYFIELD_H * self.game.scale;
                 let play = Rect::from_min_size(
                     Pos2::new(self.game.origin.0, self.game.origin.1),
                     Vec2::new(pw, ph),
                 );
-
-                let (response, painter) = ui.allocate_painter(full.size(), Sense::click_and_drag());
 
                 if let Some(tex) = &self.bg_texture {
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));

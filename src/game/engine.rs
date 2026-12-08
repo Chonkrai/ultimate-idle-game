@@ -182,9 +182,18 @@ impl Game {
         use super::balance::PLAYFIELD_MARGIN_FRAC;
         let margin = screen_rect.width().min(screen_rect.height()) * PLAYFIELD_MARGIN_FRAC;
         let inner = screen_rect.shrink(margin);
-        let sx = inner.width() / PLAYFIELD_W;
-        let sy = inner.height() / PLAYFIELD_H;
-        self.scale = sx.min(sy);
+        // Guard against degenerate / pre-layout rects that would explode sprite sizes.
+        let sx = if inner.width() > 1.0 {
+            inner.width() / PLAYFIELD_W
+        } else {
+            1.0
+        };
+        let sy = if inner.height() > 1.0 {
+            inner.height() / PLAYFIELD_H
+        } else {
+            1.0
+        };
+        self.scale = sx.min(sy).clamp(0.05, 8.0);
         let pw = PLAYFIELD_W * self.scale;
         let ph = PLAYFIELD_H * self.scale;
         self.origin = (

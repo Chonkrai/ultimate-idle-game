@@ -1,7 +1,9 @@
 use eframe::egui;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
-use crate::game::balance::APPROACH_START_SCALE;
+use crate::game::balance::{
+    cursor_diameter_screen, cursor_trail_diameter_screen, APPROACH_START_SCALE,
+};
 use crate::skin::SkinTextures;
 
 use super::util::ease_out;
@@ -179,82 +181,71 @@ impl OsuIdleApp {
         }
 
         // Always draw the skin cursor/trail during play (OS cursor is hidden window-wide).
-        {
+        // Diameter is locked to 64 osu!px × playfield scale (clamped) — never texture/window size.
+        let play_short = play.width().min(play.height());
+        let pressed = self.game.key_pressed;
+        let cursor_d = cursor_diameter_screen(self.game.scale, play_short, pressed, cursor_expand);
 
-            if !reduced {
-                for &(x, y, t) in &self.game.cursor_trail {
-                    let age = now - t;
-                    if age > 180.0 {
-                        continue;
-                    }
-                    let life = 1.0 - (age / 180.0) as f32;
-                    // Trail sprite ~constant screen feel, lightly scaled with playfield.
-                    let size = (22.0 + life * 10.0) * self.game.scale.max(0.75);
-                    let pos = self.game.to_screen(x, y);
-                    if let Some(tex) = skin.and_then(|s| s.cursor_trail.as_ref()) {
-                        let rect = Rect::from_center_size(pos, Vec2::splat(size));
-                        painter.image(
-                            tex.id(),
-                            rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::from_rgba_unmultiplied(
-                                255,
-                                255,
-                                255,
-                                (50.0 + life * 120.0) as u8,
-                            ),
-                        );
-                    } else {
-                        painter.circle_filled(
-                            pos,
-                            size * 0.28,
-                            Color32::from_rgba_unmultiplied(
-                                250,
-                                204,
-                                21,
-                                (40.0 + life * 90.0) as u8,
-                            ),
-                        );
-                    }
+        if !reduced {
+            for &(x, y, t) in &self.game.cursor_trail {
+                let age = now - t;
+                if age > 180.0 {
+                    continue;
+                }
+                let life = 1.0 - (age / 180.0) as f32;
+                let size = cursor_trail_diameter_screen(cursor_d, life);
+                let pos = self.game.to_screen(x, y);
+                if let Some(tex) = skin.and_then(|s| s.cursor_trail.as_ref()) {
+                    let rect = Rect::from_center_size(pos, Vec2::splat(size));
+                    painter.image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            (50.0 + life * 120.0) as u8,
+                        ),
+                    );
+                } else {
+                    painter.circle_filled(
+                        pos,
+                        size * 0.28,
+                        Color32::from_rgba_unmultiplied(
+                            250,
+                            204,
+                            21,
+                            (40.0 + life * 90.0) as u8,
+                        ),
+                    );
                 }
             }
-            let pos = self.game.to_screen(self.game.cursor_x, self.game.cursor_y);
-            let pressed = self.game.key_pressed;
-            let auto_tint = if self.game.save.auto_enabled {
+        }
+        let pos = self.game.to_screen(self.game.cursor_x, self.game.cursor_y);
+        let auto_tint = if self.game.save.auto_enabled {
+            Color32::from_rgb(52, 211, 153)
+        } else {
+            Color32::WHITE
+        };
+        if let Some(tex) = skin.and_then(|s| s.cursor.as_ref()) {
+            let rect = Rect::from_center_size(pos, Vec2::splat(cursor_d));
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                auto_tint,
+            );
+        } else {
+            let color = if self.game.save.auto_enabled {
                 Color32::from_rgb(52, 211, 153)
             } else {
-                Color32::WHITE
+                Color32::from_rgb(250, 204, 21)
             };
-            if let Some(tex) = skin.and_then(|s| s.cursor.as_ref()) {
-                // Base cursor ~64 osu!px diameter, scaled with playfield; expand on press if allowed.
-                let base = 64.0 * self.game.scale;
-                let s = if pressed && cursor_expand {
-                    base * 1.15
-                } else if pressed {
-                    base
-                } else {
-                    base
-                };
-                let rect = Rect::from_center_size(pos, Vec2::splat(s));
-                painter.image(
-                    tex.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    auto_tint,
-                );
-            } else {
-                let color = if self.game.save.auto_enabled {
-                    Color32::from_rgb(52, 211, 153)
-                } else {
-                    Color32::from_rgb(250, 204, 21)
-                };
-                let rad = if pressed && cursor_expand { 10.0 } else { 14.0 };
-                painter.circle_stroke(pos, rad, Stroke::new(2.0_f32, color));
-                painter.circle_filled(pos, 3.0, Color32::from_rgb(253, 230, 138));
-            }
+            let rad = cursor_d * 0.22;
+            painter.circle_stroke(pos, rad, Stroke::new(2.0_f32, color));
+            painter.circle_filled(pos, (cursor_d * 0.05).max(2.0), Color32::from_rgb(253, 230, 138));
         }
-
-        let _ = play;
     }
 
     pub(crate) fn draw_circle_layers(
