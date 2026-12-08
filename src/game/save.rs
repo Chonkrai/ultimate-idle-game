@@ -57,6 +57,8 @@ pub fn load_save() -> (SaveData, u64) {
                 if save.settings.music_volume <= 0.001 {
                     save.settings.music_volume = 0.45;
                 }
+                // key_pause defaults via serde; hit keys may be legacy lowercase — left as-is
+                // (egui Key::from_name accepts both). Invalid strings repaired in app startup.
                 let offline = now_ms().saturating_sub(save.last_save_at);
                 (save, offline)
             }

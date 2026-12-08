@@ -189,8 +189,13 @@ pub struct UpgradeDef {
 pub struct Settings {
     pub master_volume: f32,
     pub hitsounds: bool,
+    /// Hit key 1 (legacy field name; default Z). Stored as egui `Key::name`.
     pub key_z: String,
+    /// Hit key 2 (legacy field name; default X).
     pub key_x: String,
+    /// Pause / resume during play (default Escape).
+    #[serde(default = "default_key_pause")]
+    pub key_pause: String,
     pub reduced_motion: bool,
     #[serde(default)]
     pub music_volume: f32,
@@ -206,13 +211,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_key_pause() -> String {
+    "Escape".into()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             master_volume: 0.55,
             hitsounds: true,
-            key_z: "z".into(),
-            key_x: "x".into(),
+            key_z: "Z".into(),
+            key_x: "X".into(),
+            key_pause: default_key_pause(),
             reduced_motion: false,
             music_volume: 0.45,
             audio_offset_ms: 0,
