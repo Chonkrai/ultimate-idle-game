@@ -6,17 +6,20 @@ use crate::game::balance::{approach_rate, current_bpm, PLAYFIELD_H, PLAYFIELD_W}
 use crate::game::engine::PlayMode;
 use crate::map_clock::MapClock;
 use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED};
-use crate::ui::widgets::{danger_button, ghost_button};
+use crate::ui::widgets::{danger_button, ghost_button, primary_button};
 
 use super::util::{format_score_digits, load_background_texture};
 use super::{HubTab, OsuIdleApp, Screen};
 
 impl OsuIdleApp {
-    pub(crate) fn set_paused(&mut self, paused: bool) {
+    pub(crate) fn set_paused(&mut self, paused: bool, wall_now: f64) {
         if self.paused == paused {
             return;
         }
         self.paused = paused;
+        if let Some(clock) = self.map_clock.as_mut() {
+            clock.set_paused(paused, wall_now);
+        }
         if paused {
             self.music.pause();
         } else {
@@ -27,6 +30,8 @@ impl OsuIdleApp {
                     .as_ref()
                     .map(|c| c.last_now_ms())
                     .unwrap_or_else(|| self.music.position_ms());
+            } else {
+                self.last_time = wall_now;
             }
         }
     }
@@ -108,7 +113,8 @@ impl OsuIdleApp {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let pause_label = if self.paused { "Resume" } else { "Pause" };
                         if ghost_button(ui, pause_label).clicked() {
-                            self.set_paused(!self.paused);
+                            let wall = ctx.input(|i| i.time) * 1000.0;
+                            self.set_paused(!self.paused, wall);
                         }
                         if danger_button(ui, "Exit").clicked() {
                             self.return_to_hub(now);
@@ -123,6 +129,40 @@ impl OsuIdleApp {
                     });
                 });
             });
+
+        // Centered pause menu: Esc resumes; Quit returns to hub.
+        if self.paused {
+            egui::Area::new(egui::Id::new("pause_menu"))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    theme::glass_frame().show(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Paused")
+                                    .strong()
+                                    .size(22.0)
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                            ui.label(
+                                RichText::new("Esc — resume")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            ui.add_space(10.0);
+                            if primary_button(ui, "Resume").clicked() {
+                                let wall = ctx.input(|i| i.time) * 1000.0;
+                                self.set_paused(false, wall);
+                            }
+                            ui.add_space(6.0);
+                            if danger_button(ui, "Quit to Hub").clicked() {
+                                self.return_to_hub(now);
+                            }
+                        });
+                    });
+                });
+        }
     }
 
     pub(crate) fn draw_play_hud_overlay(&self, painter: &egui::Painter, play: Rect, now: f64) {
