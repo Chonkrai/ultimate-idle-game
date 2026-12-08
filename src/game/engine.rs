@@ -270,6 +270,7 @@ impl Game {
 
     /// osu-like: hit the earliest active circle under the cursor (not nearest).
     /// One circle per press — no multi-hit through stacks.
+    /// Presses outside HitWindow50 do nothing (miss only on expire), matching lazer.
     pub fn try_hit(&mut self, now: f64) {
         let radius = self.hit_radius_osu();
         let windows = hit_windows();
@@ -292,20 +293,20 @@ impl Game {
         let hit_at = self.circles[i].hit_at;
         let id = self.circles[i].id;
         let err = (now - hit_at).abs();
+        // Outside the 50 window: ignore the press (do not force a miss).
+        if err > windows.ok {
+            return;
+        }
         let judgment = if err <= windows.perfect {
             Judgment::Perfect
         } else if err <= windows.good {
             Judgment::Good
-        } else if err <= windows.ok {
-            Judgment::Ok
-        } else if now < hit_at - windows.ok {
-            return; // too early
         } else {
-            Judgment::Miss
+            Judgment::Ok
         };
 
-        self.circles[i].hit = judgment != Judgment::Miss;
-        self.circles[i].missed = judgment == Judgment::Miss;
+        self.circles[i].hit = true;
+        self.circles[i].missed = false;
         self.apply_judgment_id(id, judgment, now, false);
     }
 
@@ -391,28 +392,35 @@ impl Game {
 
     fn spawn_fx(&mut self, circle: &HitCircle, judgment: Judgment, gained: f64, now: f64) {
         let color = judgment_color(judgment);
+        // Judgment text pops in large then settles (lazer-ish hit result feel).
+        let life = if judgment == Judgment::Miss {
+            550.0
+        } else {
+            780.0
+        };
         self.popups.push(Popup {
             x: circle.x,
-            y: circle.y - 28.0,
+            y: circle.y - 18.0,
             text: judgment.label().into(),
             color,
             born: now,
-            life: 700.0,
-            scale: if judgment == Judgment::Perfect {
-                1.15
-            } else {
-                1.0
+            life,
+            scale: match judgment {
+                Judgment::Perfect => 1.35,
+                Judgment::Good => 1.15,
+                Judgment::Ok => 1.0,
+                Judgment::Miss => 1.05,
             },
         });
         if gained > 0.0 {
             self.popups.push(Popup {
-                x: circle.x + 36.0,
-                y: circle.y + 8.0,
+                x: circle.x + 40.0,
+                y: circle.y + 10.0,
                 text: format!("+{}", format_num(gained)),
-                color: [165, 243, 252, 255],
+                color: [165, 243, 252, 220],
                 born: now,
-                life: 800.0,
-                scale: 0.85,
+                life: 720.0,
+                scale: 0.8,
             });
         }
         self.bursts.push(Burst {
@@ -420,26 +428,41 @@ impl Game {
             y: circle.y,
             color,
             born: now,
-            life: 450.0,
+            life: if judgment == Judgment::Miss {
+                320.0
+            } else {
+                420.0
+            },
             radius: visual_radius_osu(),
         });
         if !self.save.settings.reduced_motion && judgment != Judgment::Miss {
-            for i in 0..10 {
-                let ang = std::f32::consts::TAU * i as f32 / 10.0
+            let n = match judgment {
+                Judgment::Perfect => 12,
+                Judgment::Good => 8,
+                _ => 5,
+            };
+            for i in 0..n {
+                let ang = std::f32::consts::TAU * i as f32 / n as f32
                     + self.rng.gen_range(-0.2..0.2);
-                let spd = self.rng.gen_range(40.0..120.0);
+                let spd = self.rng.gen_range(50.0..140.0);
                 self.particles.push(Particle {
                     x: circle.x,
                     y: circle.y,
                     vx: ang.cos() * spd,
                     vy: ang.sin() * spd,
                     born: now,
-                    life: 500.0,
+                    life: 480.0,
                     color,
-                    size: self.rng.gen_range(2.0..4.0),
+                    size: self.rng.gen_range(2.0..4.5),
                 });
             }
         }
+    }
+
+    pub fn accuracy(&self) -> f64 {
+        use super::balance::accuracy_percent;
+        let s = &self.save.stats;
+        accuracy_percent(s.hits300, s.hits100, s.hits50, s.misses)
     }
 
     pub fn persist(&mut self) {
