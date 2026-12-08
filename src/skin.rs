@@ -40,7 +40,8 @@ fn load_rgba(path: &Path) -> Option<ColorImage> {
                 yellowish += 1;
             }
         }
-        if yellowish > 8 && path.file_name().and_then(|s| s.to_str()) == Some("hitcircle.png") {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if yellowish > 8 && (name == "hitcircle.png" || name == "hitcircle@2x.png") {
             return None;
         }
     }
@@ -52,6 +53,16 @@ fn load_tex(ctx: &egui::Context, name: &str, path: &Path) -> Option<TextureHandl
     Some(ctx.load_texture(name, image, TextureOptions::LINEAR))
 }
 
+/// Prefer `@2x` retina assets, then 1x filenames.
+fn load_first(ctx: &egui::Context, tex_name: &str, root: &Path, candidates: &[&str]) -> Option<TextureHandle> {
+    for file in candidates {
+        if let Some(t) = load_tex(ctx, tex_name, &root.join(file)) {
+            return Some(t);
+        }
+    }
+    None
+}
+
 pub fn load_skin(ctx: &egui::Context) -> SkinTextures {
     let mut skin = SkinTextures::default();
     for root in skin_search_paths() {
@@ -59,29 +70,39 @@ pub fn load_skin(ctx: &egui::Context) -> SkinTextures {
             continue;
         }
         if skin.hitcircle.is_none() {
-            skin.hitcircle = load_tex(ctx, "hitcircle", &root.join("hitcircle.png"));
+            skin.hitcircle = load_first(
+                ctx,
+                "hitcircle",
+                &root,
+                &["hitcircle@2x.png", "hitcircle.png"],
+            );
         }
         if skin.hitcircle_overlay.is_none() {
-            for name in ["hitcircleoverlay.png", "hitcircleoverlay@2x.png"] {
-                if let Some(t) = load_tex(ctx, "hitcircleoverlay", &root.join(name)) {
-                    skin.hitcircle_overlay = Some(t);
-                    break;
-                }
-            }
+            skin.hitcircle_overlay = load_first(
+                ctx,
+                "hitcircleoverlay",
+                &root,
+                &["hitcircleoverlay@2x.png", "hitcircleoverlay.png"],
+            );
         }
         if skin.approach.is_none() {
-            for name in ["approachcircle.png", "approachcircle@2x.png"] {
-                if let Some(t) = load_tex(ctx, "approach", &root.join(name)) {
-                    skin.approach = Some(t);
-                    break;
-                }
-            }
+            skin.approach = load_first(
+                ctx,
+                "approach",
+                &root,
+                &["approachcircle@2x.png", "approachcircle.png"],
+            );
         }
         if skin.cursor.is_none() {
-            skin.cursor = load_tex(ctx, "cursor", &root.join("cursor.png"));
+            skin.cursor = load_first(ctx, "cursor", &root, &["cursor@2x.png", "cursor.png"]);
         }
         if skin.cursor_trail.is_none() {
-            skin.cursor_trail = load_tex(ctx, "cursortrail", &root.join("cursortrail.png"));
+            skin.cursor_trail = load_first(
+                ctx,
+                "cursortrail",
+                &root,
+                &["cursortrail@2x.png", "cursortrail.png"],
+            );
         }
     }
     skin
@@ -89,7 +110,12 @@ pub fn load_skin(ctx: &egui::Context) -> SkinTextures {
 
 pub fn hitsound_path() -> Option<PathBuf> {
     for root in skin_search_paths() {
-        for name in ["normal-hitclap.wav", "normal-hitnormal.wav"] {
+        for name in [
+            "normal-hitclap.wav",
+            "normal-hitnormal.wav",
+            "normal-hitfinish.wav",
+            "normal-hitwhistle.wav",
+        ] {
             let p = root.join(name);
             if p.exists() {
                 return Some(p);

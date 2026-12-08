@@ -9,3 +9,5 @@ legacy/web/dist/
 .idea/
 release-dist/
 *.zip
+*.osk
+_osk_extract/
