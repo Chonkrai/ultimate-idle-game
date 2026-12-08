@@ -1,74 +1,45 @@
-# osu! Idle
+# osu! Idle (native)
 
-An osu!-inspired idle / incremental web game for **Joshua Bugg**.
+osu!-inspired idle / stamina practice game for **Windows** — Rust + egui desktop exe.
 
-Hover hit circles and press **Z** / **X** (or click) as approach circles shrink in. Better judgments earn more PP. Buy upgrades, unlock idle auto-players, and Rank Up (prestige) for permanent multipliers.
+Hover hit circles and press **Z** / **X** (or click) as approach circles shrink. Earn PP, buy upgrades, idle with Auto/Relax/Autopilot, and Rank Up (prestige).
 
-## Run
-
-```bash
-npm install
-npm run dev
-```
-
-Open the printed local URL (default `http://localhost:5173`).
-
-Production build:
+## Run (dev)
 
 ```bash
-npm run build
-npm run preview
+cargo run --release
 ```
 
-## Stack
+## Run (release package)
 
-- **TypeScript + Vite + Canvas 2D** — 60fps playfield, glassmorphism DOM HUD
-- **Web Audio** — skin WAV hitsounds with synthesized fallback
-- **localStorage** — autosave + offline earnings summary
+1. Download the latest **Windows** release zip from GitHub Releases.
+2. Unzip anywhere.
+3. Double-click `osu-idle.exe` (keep the `skin/` folder next to the exe).
 
-## Architecture (short)
+Build a local package:
 
-| Layer | Role |
-|-------|------|
-| `src/game/engine.ts` | Spawn / hit / idle / prestige loop |
-| `src/game/balance.ts` | Costs, multipliers, windows, idle efficiency |
-| `src/game/renderer.ts` | Circles, approach, cursor/trail, FX |
-| `src/skin/loader.ts` | Drop-in skin assets + procedural fallbacks |
-| `src/audio/hitsounds.ts` | Clap / synth hitsounds |
-| `src/ui/shell.ts` | HUD, upgrades, settings, welcome-back |
+```powershell
+.\scripts\package-release.ps1
+```
 
-Full write-up: see project docs `architecture.md` (also mirrored in-repo concepts below).
+Output lands in `release-dist/osu-idle-windows.zip`.
 
-### Gameplay loop
+## What’s in this build
 
-1. Circles spawn on the playfield with approach rings.
-2. Cursor over circle + key/click → judgment `300` / `100` / `50` / `miss` from timing error.
-3. PP = judgment base × PP-upgrade × combo mult × prestige mult.
-4. Miss resets combo.
-5. Auto / Relax / Autopilot grant stacked idle efficiency while circles keep spawning.
-6. Away time (capped 12h) converts idle PP/sec into a welcome-back grant.
+| Feature | Detail |
+|---------|--------|
+| Circle size | Fixed **CS 4** (`r ≈ 36.495` osu!px via wiki formula), scaled to the 512×384 playfield |
+| Patterns | Flow-oriented singles / bursts / triples / streams / jump→stream |
+| Stacking | osu!-like stack offset + earliest-under-cursor hit (no multi-hit glitches) |
+| Idle | PP, upgrades, AR, autos, prestige, JSON save under `%AppData%/osu-idle/` |
+| Skin | Drop-in PNGs/WAV in `assets/skin/` (copied beside the exe on package) |
 
-### Progression balance (notes)
+## Legacy web build
 
-- Base 300 = **10 PP**; 100 = 5; 50 = 2.
-- Upgrades: PP Gain, Circle Size, Timing Window, Spawn Rate, Combo Power, then Auto → Relax → Autopilot.
-- Idle efficiency stacks with diminishing returns, capped ~92%.
-- Prestige ranks **D → C → B → A → S → SS** with permanent mults **1 → 1.5 → 2.25 → 3.5 → 5.5 → 9**.
-- Rank-up costs lifetime PP (5K / 25K / 120K / 600K / 3M); resets upgrades & current PP, keeps settings.
-
-### Skin drop-in (`public/skin/`)
-
-| Asset | Use |
-|-------|-----|
-| `hitcircle.png` | Optional colored base (procedural tint if missing / trail-like) |
-| `hitcircleoverlay.png` | Silver ring |
-| `approachcircle.png` | White approach (additive) |
-| `cursor.png` | Large yellow glow cursor |
-| `cursortrail.png` | Smaller yellow glow trail |
-| `normal-hitclap.wav` | Hitsound |
+The previous TypeScript + Vite client lives under `legacy/web/` for reference. Prefer the native exe.
 
 ## Controls
 
-- **Z** / **X** — hit (rebindable in Settings)
+- **Z** / **X** — hit
 - **Click** — hit under cursor
-- Top **Upgrades** toggles the side panel; **Settings** for volume, hitsounds, keys, reduced motion
+- **Upgrades** / **Settings** — side panel / window

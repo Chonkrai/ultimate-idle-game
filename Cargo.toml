@@ -1,0 +1,28 @@
+[package]
+name = "osu-idle"
+version = "0.2.0"
+edition = "2021"
+description = "osu!-inspired idle / stamina practice game (native)"
+license = "MIT"
+authors = ["Joshua Bugg"]
+repository = "https://github.com/Chonkrai/ultimate-idle-game"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+rodio = { version = "0.20", default-features = true, features = ["wav"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+dirs = "6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
+
+[[bin]]
+name = "osu-idle"
+path = "src/main.rs"

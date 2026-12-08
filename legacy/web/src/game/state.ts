@@ -34,8 +34,9 @@ export function defaultSave(): SaveData {
     upgrades: {
       ppPerHit: 0,
       circleSize: 0,
-      hitWindow: 0,
-      spawnRate: 0,
+      approachRate: 0,
+      tempo: 0,
+      patterns: 0,
       comboBoost: 0,
       auto: 0,
       relax: 0,
@@ -55,16 +56,39 @@ export function defaultSave(): SaveData {
   };
 }
 
+/** Migrate v1 saves: hitWindow→approachRate, spawnRate→tempo; add patterns. */
+function migrateUpgrades(
+  raw: Record<string, number> | undefined,
+): SaveData['upgrades'] {
+  const base = defaultSave().upgrades;
+  const src = raw ?? {};
+  const next = { ...base, ...Object.fromEntries(
+    Object.keys(base).map((k) => [k, (src as Record<string, number>)[k] ?? base[k as UpgradeId]]),
+  ) } as SaveData['upgrades'];
+
+  // Legacy keys
+  if (typeof (src as { hitWindow?: number }).hitWindow === 'number' && !src.approachRate) {
+    next.approachRate = (src as { hitWindow: number }).hitWindow;
+  }
+  if (typeof (src as { spawnRate?: number }).spawnRate === 'number' && !src.tempo) {
+    next.tempo = (src as { spawnRate: number }).spawnRate;
+  }
+  if (typeof next.patterns !== 'number') next.patterns = 0;
+  return next;
+}
+
 export function loadSave(): { save: SaveData; offlineMs: number } {
   try {
     const raw = localStorage.getItem(SAVE_KEY);
     if (!raw) return { save: defaultSave(), offlineMs: 0 };
-    const parsed = JSON.parse(raw) as Partial<SaveData>;
+    const parsed = JSON.parse(raw) as Partial<SaveData> & {
+      upgrades?: Record<string, number>;
+    };
     const base = defaultSave();
     const save: SaveData = {
       ...base,
       ...parsed,
-      upgrades: { ...base.upgrades, ...(parsed.upgrades ?? {}) },
+      upgrades: migrateUpgrades(parsed.upgrades),
       settings: { ...base.settings, ...(parsed.settings ?? {}) },
       stats: { ...base.stats, ...(parsed.stats ?? {}) },
       version: SAVE_VERSION,

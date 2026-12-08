@@ -9,16 +9,22 @@ import {
   PRESTIGE_MULT,
   UPGRADES,
   approachMs,
+  approachRate,
   circleRadius,
   comboMultiplier,
+  currentBpm,
   estimatePpPerSec,
   hitWindows,
   idleEfficiency,
   nextPrestige,
-  spawnInterval,
   upgradeCost,
   upgradeEffect,
 } from './balance';
+import {
+  scheduleNextPattern,
+  type ScheduledNote,
+  type SequencerState,
+} from './patterns';
 import { JUDGMENT_COLORS, PlayfieldRenderer } from './renderer';
 import {
   buyUpgrade,
@@ -61,7 +67,6 @@ export class Game {
 
   private nextCircleId = 1;
   private nextFxId = 1;
-  private spawnAcc = 0;
   private idleAcc = 0;
   private lastTs = 0;
   private running = false;
@@ -72,6 +77,10 @@ export class Game {
   private pendingOffline: OfflineSummary | null = null;
   private onUi: (() => void) | null = null;
   private fieldEl: HTMLElement;
+
+  /** Upcoming notes from the BPM pattern sequencer */
+  private noteQueue: ScheduledNote[] = [];
+  private seqState: SequencerState = { nextPatternAt: 0, lastX: 0, lastY: 0 };
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -128,6 +137,7 @@ export class Game {
     this.running = true;
     this.lastTs = performance.now();
     this.lastRafTs = this.lastTs;
+    this.seqState.nextPatternAt = this.lastTs;
     const frame = (ts: number) => {
       if (!this.running) return;
       this.lastRafTs = ts;
@@ -143,7 +153,6 @@ export class Game {
     window.setInterval(() => {
       if (!this.running) return;
       const ts = performance.now();
-      // If rAF is healthy, skip. If stalled >180ms, drive the sim ourselves.
       if (ts - this.lastRafTs < 180) return;
       const dt = Math.min(200, ts - this.lastTs);
       if (dt < 16) return;
@@ -213,11 +222,14 @@ export class Game {
     const capped = Math.min(awayMs, 1000 * 60 * 60 * 12); // 12h cap
     const rate = this.currentIdlePpPerSec();
     const earned = rate * (capped / 1000);
-    const interval = spawnInterval(this.save.upgrades.spawnRate);
+    const bpm = currentBpm(this.save.upgrades.tempo);
+    const notesPerSec = (bpm / 60) * 0.55 * (1 + this.save.upgrades.patterns * 0.1);
     return {
       awayMs: capped,
       earnedPp: Math.floor(earned),
-      estimatedHits: Math.floor((capped / interval) * idleEfficiency(this.save.upgrades)),
+      estimatedHits: Math.floor(
+        (capped / 1000) * notesPerSec * idleEfficiency(this.save.upgrades),
+      ),
     };
   }
 
@@ -225,10 +237,11 @@ export class Game {
     const u = this.save.upgrades;
     return estimatePpPerSec({
       ppPerHitLevel: u.ppPerHit,
-      spawnRateLevel: u.spawnRate,
+      tempoLevel: u.tempo,
+      patternLevel: u.patterns,
       comboBoostLevel: u.comboBoost,
       circleSizeLevel: u.circleSize,
-      hitWindowLevel: u.hitWindow,
+      approachRateLevel: u.approachRate,
       auto: u.auto,
       relax: u.relax,
       autopilot: u.autopilot,
@@ -250,22 +263,15 @@ export class Game {
   }
 
   private update(dt: number, now: number): void {
-    // Trail expiry
     this.cursorTrail = this.cursorTrail.filter((s) => now - s.t < 200);
     if (this.cursorInField || this.save.upgrades.autopilot > 0) {
       this.sampleTrail(now);
     }
 
-    // Spawning
-    this.spawnAcc += dt;
-    const interval = spawnInterval(this.save.upgrades.spawnRate);
-    while (this.spawnAcc >= interval && this.activeCircleCount() < MAX_ACTIVE_CIRCLES) {
-      this.spawnAcc -= interval;
-      this.spawnCircle(now);
-    }
+    this.advanceSequencer(now);
 
     // Expire misses
-    const windows = hitWindows(this.save.upgrades.hitWindow);
+    const windows = hitWindows();
     for (const c of this.circles) {
       if (c.hit || c.missed) continue;
       if (now > c.hitAt + windows.miss) {
@@ -278,7 +284,6 @@ export class Game {
       return true;
     });
 
-    // Idle auto-players: poll often; efficiency = chance to take an in-window hit
     const eff = idleEfficiency(this.save.upgrades);
     if (eff > 0) {
       this.idleAcc += dt;
@@ -289,19 +294,16 @@ export class Game {
       }
     }
 
-    // FX cleanup
     this.popups = this.popups.filter((p) => now - p.born < p.life);
     this.bursts = this.bursts.filter((b) => now - b.born < b.life);
     this.particles = this.particles.filter((p) => now - p.born < p.life);
 
-    // PP/sec rolling window
     const cutoff = now - 2000;
     this.recentPpWindow = this.recentPpWindow.filter((e) => e.t >= cutoff);
     const sum = this.recentPpWindow.reduce((a, e) => a + e.pp, 0);
     const activeRate = sum / 2;
     this.ppPerSecSmooth = this.ppPerSecSmooth * 0.9 + activeRate * 0.1;
 
-    // Autosave
     this.saveAcc += dt;
     if (this.saveAcc > 5000) {
       this.saveAcc = 0;
@@ -309,35 +311,66 @@ export class Game {
     }
   }
 
-  private activeCircleCount(): number {
-    return this.circles.filter((c) => !c.hit && !c.missed).length;
+  /**
+   * Keep a short queue of beat-aligned notes and materialize circles
+   * when their approach preempt begins.
+   */
+  private advanceSequencer(now: number): void {
+    const u = this.save.upgrades;
+    const bpm = currentBpm(u.tempo);
+    const ap = approachMs(u.approachRate);
+    const radius = circleRadius(u.circleSize);
+    const pad = radius + 24;
+    const windows = hitWindows();
+
+    // Schedule ahead so approach rings have time to appear
+    const horizon = now + ap + 800;
+    let guard = 0;
+    while (this.noteQueue.length < 24 && this.seqState.nextPatternAt < horizon && guard++ < 20) {
+      scheduleNextPattern(
+        this.noteQueue,
+        this.seqState,
+        now,
+        bpm,
+        u.patterns,
+        pad,
+        this.width,
+        this.height,
+        2,
+      );
+    }
+
+    // Spawn when approach should start (hitAt - preempt)
+    while (
+      this.noteQueue.length > 0 &&
+      this.activeCircleCount() < MAX_ACTIVE_CIRCLES &&
+      this.noteQueue[0]!.hitAt - ap <= now
+    ) {
+      const note = this.noteQueue.shift()!;
+      // Drop notes that are already past the miss window (tab throttle catch-up)
+      if (note.hitAt + windows.miss < now) continue;
+      this.circles.push({
+        id: this.nextCircleId++,
+        x: note.x,
+        y: note.y,
+        spawnAt: now,
+        hitAt: note.hitAt,
+        expireAt: note.hitAt + windows.miss,
+        hit: false,
+        missed: false,
+      });
+    }
   }
 
-  private spawnCircle(now: number): void {
-    const radius = circleRadius(this.save.upgrades.circleSize);
-    const pad = radius + 24;
-    const ap = approachMs(this.save.upgrades.hitWindow);
-    const windows = hitWindows(this.save.upgrades.hitWindow);
-    const x = randRange(pad, this.width - pad);
-    const y = randRange(pad, this.height - pad);
-    const hitAt = now + ap;
-    this.circles.push({
-      id: this.nextCircleId++,
-      x,
-      y,
-      spawnAt: now,
-      hitAt,
-      expireAt: hitAt + windows.miss,
-      hit: false,
-      missed: false,
-    });
+  private activeCircleCount(): number {
+    return this.circles.filter((c) => !c.hit && !c.missed).length;
   }
 
   /** Public for smoke tests / autopilot helpers */
   tryHit(): void {
     const now = performance.now();
     const radius = circleRadius(this.save.upgrades.circleSize);
-    const windows = hitWindows(this.save.upgrades.hitWindow);
+    const windows = hitWindows();
 
     let best: HitCircle | null = null;
     let bestDist = Infinity;
@@ -357,7 +390,6 @@ export class Game {
     else if (err <= windows.good) judgment = '100';
     else if (err <= windows.ok) judgment = '50';
     else if (now < best.hitAt - windows.ok) {
-      // Too early — ignore (osu!-like)
       return;
     } else judgment = 'miss';
 
@@ -367,8 +399,7 @@ export class Game {
   }
 
   private idleHit(now: number, efficiency: number): void {
-    // Prefer a circle that is inside the OK window right now
-    const windows = hitWindows(this.save.upgrades.hitWindow);
+    const windows = hitWindows();
     let best: HitCircle | null = null;
     let bestErr = Infinity;
     for (const c of this.circles) {
@@ -381,15 +412,13 @@ export class Game {
     }
     if (!best) return;
 
-    // Efficiency is the chance we actually take this available hit
     if (Math.random() > efficiency) return;
 
-    const timing = bestErr / windows.ok; // 0 perfect .. 1 edge
+    const timing = bestErr / windows.ok;
     let judgment: Judgment;
     if (timing <= 0.35) judgment = '300';
     else if (timing <= 0.7) judgment = '100';
     else judgment = '50';
-    // Small miss chance even when engaging, worse at low efficiency
     if (Math.random() > 0.85 + efficiency * 0.12) judgment = 'miss';
 
     if (this.save.upgrades.autopilot > 0 && judgment !== 'miss') {
@@ -429,7 +458,7 @@ export class Game {
     const combo = comboMultiplier(this.save.combo, u.comboBoost);
     const prestige = PRESTIGE_MULT[this.save.prestigeRank];
     let gained = base * combo * prestige;
-    if (fromIdle) gained *= 0.85; // slight idle tax on top of efficiency mix
+    if (fromIdle) gained *= 0.85;
     gained = Math.max(1, Math.floor(gained * 100) / 100);
 
     this.save.pp += gained;
@@ -495,7 +524,7 @@ export class Game {
 
   private draw(now: number): void {
     const r = circleRadius(this.save.upgrades.circleSize);
-    const ap = approachMs(this.save.upgrades.hitWindow);
+    const ap = approachMs(this.save.upgrades.approachRate);
     const reduced = this.save.settings.reducedMotion;
     this.renderer.clear(this.width, this.height);
 
@@ -538,6 +567,12 @@ export class Game {
     this.popups = [];
     this.bursts = [];
     this.particles = [];
+    this.noteQueue = [];
+    this.seqState = {
+      nextPatternAt: performance.now(),
+      lastX: 0,
+      lastY: 0,
+    };
     this.persist();
     this.onUi?.();
     return true;
@@ -551,7 +586,6 @@ export class Game {
     this.onUi?.();
   }
 
-  // UI helpers
   upgradeRows() {
     return UPGRADES.map((def) => {
       const level = this.save.upgrades[def.id];
@@ -581,6 +615,8 @@ export class Game {
   }
 
   hud() {
+    const ar = approachRate(this.save.upgrades.approachRate);
+    const bpm = currentBpm(this.save.upgrades.tempo);
     return {
       pp: formatNumber(this.save.pp),
       pps: formatRate(this.displayedPpPerSec()),
@@ -588,6 +624,8 @@ export class Game {
       maxCombo: this.save.maxCombo,
       rank: this.save.prestigeRank,
       idleEff: idleEfficiency(this.save.upgrades),
+      ar: Math.round(ar * 100) / 100,
+      bpm,
     };
   }
 }

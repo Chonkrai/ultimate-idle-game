@@ -5,8 +5,9 @@ export type PrestigeRank = 'D' | 'C' | 'B' | 'A' | 'S' | 'SS';
 export type UpgradeId =
   | 'ppPerHit'
   | 'circleSize'
-  | 'hitWindow'
-  | 'spawnRate'
+  | 'approachRate'
+  | 'tempo'
+  | 'patterns'
   | 'comboBoost'
   | 'auto'
   | 'relax'

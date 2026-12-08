@@ -1,6 +1,11 @@
-node_modules
-dist
+/target/
+**/node_modules/
+legacy/web/node_modules/
+legacy/web/dist/
+*.exe
+*.pdb
 .DS_Store
-*.local
-.vscode
-.idea
+.vscode/
+.idea/
+release-dist/
+*.zip
