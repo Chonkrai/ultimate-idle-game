@@ -1,20 +1,64 @@
 use rand::rngs::ThreadRng;
 use rand::Rng;
 
+use crate::beatmap::parse::Beatmap;
+
+use super::auto::{
+    auto_aim_lerp, auto_playlist_slots, auto_pp_mult, auto_roll_judgment, auto_star_cap,
+    auto_upgrade_cost, AutoLiveStats, AUTO_UPGRADES,
+};
 use super::balance::{
-    approach_ms, combo_multiplier, current_bpm, estimate_pp_per_sec, hit_radius_osu, hit_windows,
-    idle_efficiency, judgment_base_pp, next_prestige, prestige_cost, prestige_mult,
-    upgrade_cost, upgrade_effect, visual_radius_osu, FIXED_CS, MAX_ACTIVE_CIRCLES,
-    PLAYFIELD_H, PLAYFIELD_W, UPGRADES,
+    approach_ms, collection_multiplier, combo_multiplier, cs_radius_osu, current_bpm,
+    estimate_auto_pp_per_sec, estimate_pp_per_sec, first_clear_bonus_pp, grade_clear_bonus_pp,
+    hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked,
+    judgment_base_pp, map_hit_pp_scale, map_unlock_cost, next_prestige, preempt_ms_from_ar,
+    prestige_cost, prestige_mult, relax_pp_mult, required_rank_for_stars, upgrade_cost,
+    upgrade_effect, visual_radius_osu, FIXED_CS, MAX_ACTIVE_CIRCLES, PLAYFIELD_H, PLAYFIELD_W,
+    UPGRADES,
 };
 use super::patterns::{schedule_next_pattern, ScheduledNote, SequencerState};
 use super::save::{
-    buy_upgrade, can_buy, can_prestige, compute_offline, do_prestige, load_save, persist_save,
+    buy_auto_upgrade, buy_upgrade, can_buy, can_buy_auto, can_prestige, compute_offline,
+    do_prestige, load_save, persist_save,
 };
 use super::stacking::restack_active;
 use super::types::{
-    Burst, HitCircle, Judgment, OfflineSummary, Particle, Popup, PrestigeRank, SaveData, UpgradeId,
+    Burst, Grade, HitCircle, Judgment, MapRecord, MapResults, OfflineSummary, Particle, Popup,
+    PrestigeRank, SaveData, UpgradeId,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayMode {
+    Endless,
+    Map,
+}
+
+pub struct MapSession {
+    pub map: Beatmap,
+    pub object_index: usize,
+    pub combo_color: usize,
+    pub map_hits300: u64,
+    pub map_hits100: u64,
+    pub map_hits50: u64,
+    pub map_misses: u64,
+    pub map_combo: u32,
+    pub map_max_combo: u32,
+    pub map_pp: f64,
+    pub finished: bool,
+    /// Audio lead-in handled by delaying object times vs clock starting at 0.
+    pub clock_offset_ms: f64,
+}
+
+impl MapSession {
+    pub fn accuracy(&self) -> f64 {
+        super::balance::accuracy_percent(
+            self.map_hits300,
+            self.map_hits100,
+            self.map_hits50,
+            self.map_misses,
+        )
+    }
+}
 
 pub struct Game {
     pub save: SaveData,
@@ -30,6 +74,11 @@ pub struct Game {
     pub pending_offline: Option<OfflineSummary>,
     pub scale: f32,
     pub origin: (f32, f32),
+    pub mode: PlayMode,
+    pub map_session: Option<MapSession>,
+    pub pending_results: Option<MapResults>,
+    pub relax_enabled: bool,
+    pub auto_live: AutoLiveStats,
     note_queue: Vec<ScheduledNote>,
     seq: SequencerState,
     next_id: u64,
@@ -40,6 +89,7 @@ pub struct Game {
     last_trail: f64,
     rng: ThreadRng,
     pub last_hit_sound: Option<Judgment>,
+    auto_hit_acc: f64,
 }
 
 impl Game {
@@ -47,18 +97,41 @@ impl Game {
         let (mut save, offline_ms) = load_save();
         let mut pending = None;
         if offline_ms > 5_000 {
-            let rate = estimate_pp_per_sec(
+            let collection = collection_multiplier(&save.map_records);
+            let endless_rate = estimate_pp_per_sec(
                 &save.upgrades,
                 save.prestige_rank,
                 save.max_combo.max(5).min(30) as f64,
             );
+            let avg_stars = save
+                .map_records
+                .values()
+                .map(|_| 3.0)
+                .sum::<f64>()
+                .max(2.0);
+            let avg_stars = if save.auto_playlist.is_empty() {
+                2.5
+            } else {
+                avg_stars.min(auto_star_cap(&save.auto_upgrades))
+            };
+            let auto_rate = if save.auto_enabled {
+                estimate_auto_pp_per_sec(
+                    &save.auto_upgrades,
+                    save.prestige_rank,
+                    collection,
+                    avg_stars,
+                )
+            } else {
+                0.0
+            };
+            let rate = endless_rate.max(auto_rate);
             let bpm = current_bpm(save.upgrades.tempo);
             let notes = (bpm / 60.0) * 0.55 * (1.0 + save.upgrades.patterns as f64 * 0.1);
             let summary = compute_offline(
                 offline_ms,
                 rate,
                 notes,
-                idle_efficiency(&save.upgrades),
+                idle_efficiency(&save.upgrades).max(if save.auto_enabled { 0.5 } else { 0.0 }),
             );
             if summary.earned_pp > 0.0 {
                 save.pp += summary.earned_pp;
@@ -67,6 +140,7 @@ impl Game {
             pending = Some(summary);
         }
 
+        let prefer_relax = save.prefer_relax;
         Self {
             save,
             circles: Vec::new(),
@@ -81,6 +155,11 @@ impl Game {
             pending_offline: pending,
             scale: 1.0,
             origin: (0.0, 0.0),
+            mode: PlayMode::Endless,
+            map_session: None,
+            pending_results: None,
+            relax_enabled: prefer_relax,
+            auto_live: AutoLiveStats::default(),
             note_queue: Vec::new(),
             seq: SequencerState::default(),
             next_id: 1,
@@ -91,6 +170,7 @@ impl Game {
             last_trail: 0.0,
             rng: rand::thread_rng(),
             last_hit_sound: None,
+            auto_hit_acc: 0.0,
         }
     }
 
@@ -120,27 +200,113 @@ impl Game {
         )
     }
 
+    pub fn map_cs(&self) -> f32 {
+        self.map_session
+            .as_ref()
+            .map(|s| s.map.cs)
+            .unwrap_or(FIXED_CS)
+    }
+
+    pub fn map_ar(&self) -> f64 {
+        self.map_session
+            .as_ref()
+            .map(|s| s.map.ar as f64)
+            .unwrap_or_else(|| {
+                super::balance::approach_rate(self.save.upgrades.approach_rate)
+            })
+    }
+
+    pub fn map_od(&self) -> f64 {
+        self.map_session
+            .as_ref()
+            .map(|s| s.map.od as f64)
+            .unwrap_or(super::balance::FIXED_OD)
+    }
+
+    pub fn visual_radius_osu_current(&self) -> f32 {
+        if self.mode == PlayMode::Map {
+            cs_radius_osu(self.map_cs())
+        } else {
+            visual_radius_osu()
+        }
+    }
+
     pub fn visual_radius_screen(&self) -> f32 {
-        visual_radius_osu() * self.scale
+        self.visual_radius_osu_current() * self.scale
     }
 
     pub fn hit_radius_osu(&self) -> f32 {
-        hit_radius_osu(self.save.upgrades.circle_size)
+        let base = self.visual_radius_osu_current();
+        base * (1.0 + upgrade_effect(UpgradeId::CircleSize, self.save.upgrades.circle_size) as f32)
+    }
+
+    pub fn approach_preempt_ms(&self) -> f64 {
+        if self.mode == PlayMode::Map {
+            preempt_ms_from_ar(self.map_ar())
+        } else {
+            approach_ms(self.save.upgrades.approach_rate)
+        }
+    }
+
+    pub fn windows(&self) -> super::balance::HitWindow {
+        hit_windows_for_od(self.map_od())
     }
 
     pub fn start_sequencer(&mut self, now: f64) {
+        self.mode = PlayMode::Endless;
+        self.map_session = None;
         self.seq.next_pattern_at = now;
+        self.note_queue.clear();
+        self.circles.clear();
     }
 
+    pub fn start_map(&mut self, map: Beatmap) {
+        self.mode = PlayMode::Map;
+        self.note_queue.clear();
+        self.circles.clear();
+        self.popups.clear();
+        self.bursts.clear();
+        self.particles.clear();
+        self.save.combo = 0;
+        self.auto_live = AutoLiveStats::default();
+        self.map_session = Some(MapSession {
+            clock_offset_ms: map.audio_lead_in_ms,
+            map,
+            object_index: 0,
+            combo_color: 0,
+            map_hits300: 0,
+            map_hits100: 0,
+            map_hits50: 0,
+            map_misses: 0,
+            map_combo: 0,
+            map_max_combo: 0,
+            map_pp: 0.0,
+            finished: false,
+        });
+    }
+
+    pub fn stop_map_to_endless(&mut self, now: f64) {
+        self.map_session = None;
+        self.mode = PlayMode::Endless;
+        self.start_sequencer(now);
+    }
+
+    /// `now` is audio clock ms in map mode, wall/egui ms in endless.
     pub fn update(&mut self, dt_ms: f64, now: f64) {
         self.cursor_trail.retain(|(_, _, t)| now - t < 200.0);
-        if self.cursor_in_field || self.save.upgrades.autopilot > 0 {
+        if self.cursor_in_field
+            || self.save.upgrades.autopilot > 0
+            || self.save.auto_enabled
+        {
             self.sample_trail(now);
         }
 
-        self.advance_sequencer(now);
+        match self.mode {
+            PlayMode::Endless => self.advance_sequencer(now),
+            PlayMode::Map => self.advance_map(now),
+        }
 
-        let windows = hit_windows();
+        let windows = self.windows();
         let mut missed_ids = Vec::new();
         for c in &mut self.circles {
             if c.hit || c.missed {
@@ -152,7 +318,7 @@ impl Game {
             }
         }
         for id in missed_ids {
-            self.apply_judgment_id(id, Judgment::Miss, now, false);
+            self.apply_judgment_id(id, Judgment::Miss, now, HitSource::Expire);
         }
         self.circles.retain(|c| {
             if c.hit || c.missed {
@@ -162,12 +328,28 @@ impl Game {
             }
         });
 
-        let eff = idle_efficiency(&self.save.upgrades);
-        if eff > 0.0 {
-            self.idle_acc += dt_ms;
-            while self.idle_acc >= 50.0 {
-                self.idle_acc -= 50.0;
-                self.idle_hit(now, eff);
+        // Relax: auto-click when cursor is over a circle near perfect timing.
+        if self.relax_enabled && !self.save.auto_enabled {
+            self.relax_tick(now);
+        }
+
+        // Full Auto on maps / endless
+        if self.save.auto_enabled {
+            self.auto_tick(dt_ms, now);
+        } else {
+            let eff = idle_efficiency(&self.save.upgrades);
+            if self.mode == PlayMode::Endless && eff > 0.0 {
+                self.idle_acc += dt_ms;
+                while self.idle_acc >= 50.0 {
+                    self.idle_acc -= 50.0;
+                    self.idle_hit(now, eff);
+                }
+            }
+        }
+
+        if let Some(session) = &self.map_session {
+            if session.finished && self.pending_results.is_none() {
+                self.finalize_map_results();
             }
         }
 
@@ -211,7 +393,6 @@ impl Game {
         let pad = radius + 8.0;
         let windows = hit_windows();
         let pattern_level = u.patterns;
-        let tempo = u.tempo;
 
         let horizon = now + ap + 800.0;
         let mut guard = 0;
@@ -259,8 +440,62 @@ impl Game {
         }
 
         if spawned {
-            let _ = tempo; // silence if unused in future
             restack_active(&mut self.circles, ap, FIXED_CS);
+        }
+    }
+
+    fn advance_map(&mut self, now: f64) {
+        let Some(session) = self.map_session.as_mut() else {
+            return;
+        };
+        if session.finished {
+            return;
+        }
+
+        let ap = preempt_ms_from_ar(session.map.ar as f64);
+        let windows = hit_windows_for_od(session.map.od as f64);
+        let cs = session.map.cs;
+
+        let mut spawned = false;
+        while session.object_index < session.map.hit_objects.len()
+            && self.circles.iter().filter(|c| !c.hit && !c.missed).count() < MAX_ACTIVE_CIRCLES * 2
+        {
+            let obj = &session.map.hit_objects[session.object_index];
+            let hit_at = obj.time_ms;
+            if hit_at - ap > now + 50.0 {
+                break;
+            }
+            if obj.new_combo {
+                session.combo_color = (session.combo_color + 1) % 5;
+            }
+            let color = session.combo_color;
+            let id = self.next_id;
+            self.next_id += 1;
+            self.circles.push(HitCircle {
+                id,
+                base_x: obj.x.clamp(0.0, PLAYFIELD_W),
+                base_y: obj.y.clamp(0.0, PLAYFIELD_H),
+                x: obj.x.clamp(0.0, PLAYFIELD_W),
+                y: obj.y.clamp(0.0, PLAYFIELD_H),
+                hit_at,
+                expire_at: hit_at + windows.miss,
+                hit: false,
+                missed: false,
+                stack_height: 0,
+                combo_color: color,
+            });
+            session.object_index += 1;
+            spawned = true;
+        }
+
+        if spawned {
+            restack_active(&mut self.circles, ap, cs);
+        }
+
+        let done_spawning = session.object_index >= session.map.hit_objects.len();
+        let none_active = self.circles.iter().all(|c| c.hit || c.missed);
+        if done_spawning && none_active {
+            session.finished = true;
         }
     }
 
@@ -268,12 +503,12 @@ impl Game {
         self.circles.iter().filter(|c| !c.hit && !c.missed).count()
     }
 
-    /// osu-like: hit the earliest active circle under the cursor (not nearest).
-    /// One circle per press — no multi-hit through stacks.
-    /// Presses outside HitWindow50 do nothing (miss only on expire), matching lazer.
     pub fn try_hit(&mut self, now: f64) {
+        if self.save.auto_enabled {
+            return; // human input ignored while full Auto runs
+        }
         let radius = self.hit_radius_osu();
-        let windows = hit_windows();
+        let windows = self.windows();
         let (cx, cy) = (self.cursor_x, self.cursor_y);
 
         let mut best: Option<usize> = None;
@@ -293,7 +528,6 @@ impl Game {
         let hit_at = self.circles[i].hit_at;
         let id = self.circles[i].id;
         let err = (now - hit_at).abs();
-        // Outside the 50 window: ignore the press (do not force a miss).
         if err > windows.ok {
             return;
         }
@@ -307,11 +541,99 @@ impl Game {
 
         self.circles[i].hit = true;
         self.circles[i].missed = false;
-        self.apply_judgment_id(id, judgment, now, false);
+        self.apply_judgment_id(id, judgment, now, HitSource::Human);
+    }
+
+    fn relax_tick(&mut self, now: f64) {
+        let radius = self.hit_radius_osu();
+        let windows = self.windows();
+        let (cx, cy) = (self.cursor_x, self.cursor_y);
+        let mut best: Option<usize> = None;
+        let mut best_err = f64::INFINITY;
+        for (i, c) in self.circles.iter().enumerate() {
+            if c.hit || c.missed {
+                continue;
+            }
+            let dx = cx - c.x;
+            let dy = cy - c.y;
+            if dx * dx + dy * dy > radius * radius {
+                continue;
+            }
+            let err = (now - c.hit_at).abs();
+            // Only fire near perfect window so player still aims.
+            if err <= windows.perfect * 1.15 && err < best_err {
+                best_err = err;
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { return };
+        let id = self.circles[i].id;
+        self.circles[i].hit = true;
+        self.apply_judgment_id(id, Judgment::Perfect, now, HitSource::Relax);
+    }
+
+    fn auto_tick(&mut self, dt_ms: f64, now: f64) {
+        let stars = self
+            .map_session
+            .as_ref()
+            .map(|s| s.map.star_rating)
+            .unwrap_or(2.0);
+        let aim = auto_aim_lerp(&self.save.auto_upgrades);
+        // Move toward earliest active circle
+        if let Some(c) = self
+            .circles
+            .iter()
+            .filter(|c| !c.hit && !c.missed)
+            .min_by(|a, b| a.hit_at.partial_cmp(&b.hit_at).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            self.cursor_x += (c.x - self.cursor_x) * aim;
+            self.cursor_y += (c.y - self.cursor_y) * aim;
+            self.cursor_in_field = true;
+        }
+
+        self.auto_hit_acc += dt_ms;
+        if self.auto_hit_acc < 16.0 {
+            return;
+        }
+        self.auto_hit_acc = 0.0;
+
+        let windows = self.windows();
+        let radius = self.hit_radius_osu() * (0.85 + self.save.auto_upgrades.aim as f32 * 0.02);
+        let mut best: Option<usize> = None;
+        let mut best_err = f64::INFINITY;
+        for (i, c) in self.circles.iter().enumerate() {
+            if c.hit || c.missed {
+                continue;
+            }
+            let err = (now - c.hit_at).abs();
+            // Auto tends to hit late/early until upgraded
+            let timing_slop = windows.ok * (1.1 - self.save.auto_upgrades.accuracy as f64 * 0.03);
+            if err > timing_slop {
+                continue;
+            }
+            let dx = self.cursor_x - c.x;
+            let dy = self.cursor_y - c.y;
+            let aim_ok = dx * dx + dy * dy <= radius * radius
+                || self.save.auto_upgrades.aim >= 8;
+            if !aim_ok {
+                continue;
+            }
+            if err < best_err {
+                best_err = err;
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { return };
+        let judgment = auto_roll_judgment(&self.save.auto_upgrades, stars, &mut self.rng);
+        let id = self.circles[i].id;
+        self.circles[i].hit = judgment != Judgment::Miss;
+        self.circles[i].missed = judgment == Judgment::Miss;
+        self.key_pressed = judgment != Judgment::Miss;
+        self.apply_judgment_id(id, judgment, now, HitSource::Auto);
     }
 
     fn idle_hit(&mut self, now: f64, efficiency: f64) {
-        let windows = hit_windows();
+        let windows = self.windows();
         let mut best: Option<usize> = None;
         let mut best_err = f64::INFINITY;
         for (i, c) in self.circles.iter().enumerate() {
@@ -347,18 +669,37 @@ impl Game {
         let id = self.circles[i].id;
         self.circles[i].hit = judgment != Judgment::Miss;
         self.circles[i].missed = judgment == Judgment::Miss;
-        self.apply_judgment_id(id, judgment, now, true);
+        self.apply_judgment_id(id, judgment, now, HitSource::Idle);
     }
 
-    fn apply_judgment_id(&mut self, id: u64, judgment: Judgment, now: f64, from_idle: bool) {
+    fn apply_judgment_id(&mut self, id: u64, judgment: Judgment, now: f64, source: HitSource) {
         let Some(circle) = self.circles.iter().find(|c| c.id == id).cloned() else {
             return;
         };
         self.last_hit_sound = Some(judgment);
 
+        let collection = collection_multiplier(&self.save.map_records);
+        let stars = self
+            .map_session
+            .as_ref()
+            .map(|s| s.map.star_rating)
+            .unwrap_or(1.0);
+        let running_acc = self
+            .map_session
+            .as_ref()
+            .map(|s| s.accuracy())
+            .unwrap_or_else(|| self.accuracy());
+
         if judgment == Judgment::Miss {
             self.save.combo = 0;
             self.save.stats.misses += 1;
+            if let Some(s) = self.map_session.as_mut() {
+                s.map_combo = 0;
+                s.map_misses += 1;
+            }
+            if source == HitSource::Auto {
+                self.auto_live.record(judgment, 0.0, 16.0);
+            }
             self.spawn_fx(&circle, judgment, 0.0, now);
             return;
         }
@@ -373,26 +714,116 @@ impl Game {
             Judgment::Miss => {}
         }
 
-        let u = &self.save.upgrades;
-        let base = judgment_base_pp(judgment) * (1.0 + upgrade_effect(UpgradeId::PpPerHit, u.pp_per_hit));
-        let combo = combo_multiplier(self.save.combo, u.combo_boost);
-        let prestige = prestige_mult(self.save.prestige_rank);
-        let mut gained = base * combo * prestige;
-        if from_idle {
-            gained *= 0.85;
+        if let Some(s) = self.map_session.as_mut() {
+            s.map_combo += 1;
+            s.map_max_combo = s.map_max_combo.max(s.map_combo);
+            match judgment {
+                Judgment::Perfect => s.map_hits300 += 1,
+                Judgment::Good => s.map_hits100 += 1,
+                Judgment::Ok => s.map_hits50 += 1,
+                Judgment::Miss => {}
+            }
         }
-        gained = (gained * 100.0).floor() / 100.0;
-        gained = gained.max(1.0);
+
+        let u = &self.save.upgrades;
+        let mut gained = judgment_base_pp(judgment)
+            * (1.0 + upgrade_effect(UpgradeId::PpPerHit, u.pp_per_hit))
+            * combo_multiplier(self.save.combo, u.combo_boost)
+            * prestige_mult(self.save.prestige_rank)
+            * collection;
+
+        if self.mode == PlayMode::Map {
+            gained *= map_hit_pp_scale(stars, running_acc);
+        }
+
+        match source {
+            HitSource::Idle => gained *= 0.85,
+            HitSource::Relax => gained *= relax_pp_mult(u.relax),
+            HitSource::Auto => gained *= auto_pp_mult(&self.save.auto_upgrades),
+            HitSource::Human | HitSource::Expire => {}
+        }
+
+        gained = ((gained * 100.0).floor() / 100.0).max(1.0);
 
         self.save.pp += gained;
         self.save.total_pp_earned += gained;
         self.recent_pp.push((now, gained));
+        if let Some(s) = self.map_session.as_mut() {
+            s.map_pp += gained;
+        }
+        if source == HitSource::Auto {
+            self.auto_live.record(judgment, gained, 16.0);
+        }
         self.spawn_fx(&circle, judgment, gained, now);
+    }
+
+    fn finalize_map_results(&mut self) {
+        let Some(session) = self.map_session.as_ref() else {
+            return;
+        };
+        let key = session.map.key();
+        let acc = session.accuracy();
+        let has_sub = session.map_hits100 > 0 || session.map_hits50 > 0;
+        let grade = Grade::from_accuracy(acc, session.map_misses, has_sub);
+        let prev = self.save.map_records.get(&key).cloned();
+        let was_first = prev.as_ref().map(|r| !r.first_cleared).unwrap_or(true);
+        let first_bonus = if was_first {
+            first_clear_bonus_pp(session.map.star_rating)
+        } else {
+            0.0
+        };
+        let grade_bonus = grade_clear_bonus_pp(grade, session.map.star_rating, session.map_pp);
+
+        let bonus_total = first_bonus + grade_bonus;
+        self.save.pp += bonus_total;
+        self.save.total_pp_earned += bonus_total;
+
+        let record = MapRecord {
+            best_grade: prev
+                .as_ref()
+                .map(|r| r.best_grade.max(grade))
+                .unwrap_or(grade),
+            best_acc: prev
+                .as_ref()
+                .map(|r| r.best_acc.max(acc))
+                .unwrap_or(acc),
+            best_combo: prev
+                .as_ref()
+                .map(|r| r.best_combo.max(session.map_max_combo))
+                .unwrap_or(session.map_max_combo),
+            clears: prev.as_ref().map(|r| r.clears + 1).unwrap_or(1),
+            first_cleared: true,
+            total_pp_from_map: prev
+                .as_ref()
+                .map(|r| r.total_pp_from_map)
+                .unwrap_or(0.0)
+                + session.map_pp
+                + bonus_total,
+        };
+        self.save.map_records.insert(key.clone(), record);
+
+        self.pending_results = Some(MapResults {
+            map_key: key,
+            title: session.map.display_title(),
+            version: session.map.version.clone(),
+            stars: session.map.star_rating,
+            accuracy: acc,
+            max_combo: session.map_max_combo,
+            grade,
+            hits300: session.map_hits300,
+            hits100: session.map_hits100,
+            hits50: session.map_hits50,
+            misses: session.map_misses,
+            pp_earned: session.map_pp + bonus_total,
+            first_clear_bonus: first_bonus,
+            grade_bonus_pp: grade_bonus,
+            was_first_clear: was_first,
+        });
+        self.persist();
     }
 
     fn spawn_fx(&mut self, circle: &HitCircle, judgment: Judgment, gained: f64, now: f64) {
         let color = judgment_color(judgment);
-        // Judgment text pops in large then settles (lazer-ish hit result feel).
         let life = if judgment == Judgment::Miss {
             550.0
         } else {
@@ -433,7 +864,7 @@ impl Game {
             } else {
                 420.0
             },
-            radius: visual_radius_osu(),
+            radius: self.visual_radius_osu_current(),
         });
         if !self.save.settings.reduced_motion && judgment != Judgment::Miss {
             let n = match judgment {
@@ -461,6 +892,9 @@ impl Game {
 
     pub fn accuracy(&self) -> f64 {
         use super::balance::accuracy_percent;
+        if let Some(s) = &self.map_session {
+            return s.accuracy();
+        }
         let s = &self.save.stats;
         accuracy_percent(s.hits300, s.hits100, s.hits50, s.misses)
     }
@@ -478,6 +912,48 @@ impl Game {
         }
     }
 
+    pub fn try_buy_auto(&mut self, id: UpgradeId) -> bool {
+        if buy_auto_upgrade(&mut self.save, id) {
+            self.persist();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn try_unlock_map(&mut self, key: &str, stars: f64) -> bool {
+        if is_map_unlocked(
+            stars,
+            key,
+            self.save.prestige_rank,
+            &self.save.unlocked_map_keys,
+        ) {
+            return true;
+        }
+        let cost = map_unlock_cost(stars);
+        if self.save.pp < cost {
+            return false;
+        }
+        self.save.pp -= cost;
+        self.save.unlocked_map_keys.push(key.to_string());
+        self.persist();
+        true
+    }
+
+    pub fn map_gate_info(&self, key: &str, stars: f64) -> MapGateInfo {
+        let unlocked = is_map_unlocked(
+            stars,
+            key,
+            self.save.prestige_rank,
+            &self.save.unlocked_map_keys,
+        );
+        MapGateInfo {
+            unlocked,
+            required_rank: required_rank_for_stars(stars),
+            unlock_cost: map_unlock_cost(stars),
+        }
+    }
+
     pub fn try_prestige(&mut self) -> bool {
         if do_prestige(&mut self.save).is_some() {
             self.circles.clear();
@@ -486,6 +962,8 @@ impl Game {
             self.particles.clear();
             self.note_queue.clear();
             self.seq = SequencerState::default();
+            self.map_session = None;
+            self.mode = PlayMode::Endless;
             self.persist();
             true
         } else {
@@ -497,12 +975,20 @@ impl Game {
         self.pending_offline = None;
     }
 
+    pub fn take_results(&mut self) -> Option<MapResults> {
+        self.pending_results.take()
+    }
+
     pub fn displayed_pps(&self) -> f64 {
         self.pp_smooth.max(estimate_pp_per_sec(
             &self.save.upgrades,
             self.save.prestige_rank,
             self.save.max_combo.max(5).min(30) as f64,
         ))
+    }
+
+    pub fn collection_mult(&self) -> f64 {
+        collection_multiplier(&self.save.map_records)
     }
 
     pub fn upgrade_rows(&self) -> Vec<UpgradeRow> {
@@ -525,6 +1011,26 @@ impl Game {
             .collect()
     }
 
+    pub fn auto_upgrade_rows(&self) -> Vec<UpgradeRow> {
+        AUTO_UPGRADES
+            .iter()
+            .map(|def| {
+                let level = self.save.auto_upgrades.get(def.id);
+                let cost = auto_upgrade_cost(def.id, level);
+                let maxed = level >= def.max_level;
+                UpgradeRow {
+                    id: def.id,
+                    name: def.name,
+                    description: def.description,
+                    level,
+                    cost,
+                    maxed,
+                    affordable: can_buy_auto(&self.save, def.id),
+                }
+            })
+            .collect()
+    }
+
     pub fn prestige_info(&self) -> PrestigeInfo {
         let next = next_prestige(self.save.prestige_rank);
         PrestigeInfo {
@@ -541,6 +1047,46 @@ impl Game {
     pub fn take_hit_sound(&mut self) -> Option<Judgment> {
         self.last_hit_sound.take()
     }
+
+    pub fn auto_cap(&self) -> f64 {
+        auto_star_cap(&self.save.auto_upgrades)
+    }
+
+    pub fn playlist_slots(&self) -> usize {
+        auto_playlist_slots(&self.save.auto_upgrades)
+    }
+
+    pub fn toggle_relax(&mut self) {
+        self.relax_enabled = !self.relax_enabled;
+        self.save.prefer_relax = self.relax_enabled;
+        if self.relax_enabled && !self.save.seen_hints.relax {
+            self.save.seen_hints.relax = true;
+        }
+        self.persist();
+    }
+
+    pub fn set_auto_enabled(&mut self, on: bool) {
+        self.save.auto_enabled = on;
+        if on && !self.save.seen_hints.auto {
+            self.save.seen_hints.auto = true;
+        }
+        self.persist();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitSource {
+    Human,
+    Relax,
+    Auto,
+    Idle,
+    Expire,
+}
+
+pub struct MapGateInfo {
+    pub unlocked: bool,
+    pub required_rank: PrestigeRank,
+    pub unlock_cost: f64,
 }
 
 pub struct UpgradeRow {

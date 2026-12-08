@@ -2,7 +2,9 @@
 
 mod app;
 mod audio;
+mod beatmap;
 mod game;
+mod music;
 mod skin;
 
 use app::OsuIdleApp;

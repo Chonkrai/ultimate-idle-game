@@ -2,7 +2,7 @@
 
 osu!-inspired idle / stamina practice game for **Windows** — Rust + egui desktop exe.
 
-Hover hit circles and press **Z** / **X** (or click) as approach circles shrink. Earn PP, buy upgrades, idle with Auto/Relax/Autopilot, and Rank Up (prestige).
+Hover hit circles and press **Z** / **X** (or click) as approach circles shrink. Earn PP, buy upgrades, idle with Auto/Relax/Autopilot, and Rank Up (prestige). Play **imported beatmaps** from Song Select (`.osu` / `.osz`), or farm Endless practice patterns.
 
 ## Run (dev)
 
@@ -28,13 +28,16 @@ Output lands in `release-dist/osu-idle-windows.zip`.
 
 | Feature | Detail |
 |---------|--------|
-| Circle size | Fixed **CS 4** (`r ≈ 36.495` osu!px via wiki formula), scaled to the 512×384 playfield |
-| Timing | Fixed **OD 6** hit windows (lazer formula); presses outside the 50 window do nothing |
+| Circle size | Endless: fixed **CS 4**; maps use beatmap CS |
+| Timing | Endless: fixed **OD 6**; maps use beatmap OD (lazer windows) |
 | Approach | Approach circle scales **4× → 1×** into hit time |
-| Patterns | Flow-oriented singles / bursts / triples / streams / jump→stream |
+| Song Select | Browse library, import `.osu` / `.osz`, optional mirror (`config/maps-mirror.json`) |
+| Patterns | Endless flow singles / bursts / triples / streams / jump→stream |
 | Stacking | osu!-like stack offset + earliest-under-cursor hit (no multi-hit glitches) |
-| HUD | Playfield score / accuracy / combo; upgrades stay in the idle side panel |
-| Idle | PP, upgrades, AR, autos, prestige, JSON save under `%AppData%/osu-idle/` |
+| Relax | Auto-press under cursor; starts at 50% PP, mastery toward ~85% |
+| Auto | Separate upgrade tree + playlist; farms maps offline at a weaker-than-human rate |
+| HUD | Playfield score / accuracy / combo; upgrades / Auto tab in the side panel |
+| Idle | PP, upgrades, prestige, map collection, JSON save under `%AppData%/osu-idle/` |
 | Skin | Drop-in PNGs/WAV in `assets/skin/` (copied beside the exe on package) |
 
 Gameplay timing, stacking, approach, and skin layering are **ported in Rust** from osu!lazer algorithms/feel ([ppy/osu](https://github.com/ppy/osu), MIT) — not an embedded C# Framework UI.
@@ -45,6 +48,7 @@ The previous TypeScript + Vite client lives under `legacy/web/` for reference. P
 
 ## Controls
 
-- **Z** / **X** — hit
+- **Z** / **X** — hit (Relax can auto-press)
 - **Click** — hit under cursor
-- **Upgrades** / **Settings** — side panel / window
+- **Song Select** — pick / import maps; Results after a clear
+- **Upgrades** / **Auto** / **Settings** — side panel / window

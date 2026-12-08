@@ -1,3 +1,4 @@
+pub mod auto;
 pub mod balance;
 pub mod engine;
 pub mod patterns;

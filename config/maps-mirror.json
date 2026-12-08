@@ -1,0 +1,6 @@
+{
+  "user_agent": "osu-idle/0.3 (+https://github.com/Chonkrai/ultimate-idle-game)",
+  "search_url": "https://mirror.hinamizawa.ai/api/v1/hinai/search?query={query}&mode=0&status=1&amount={amount}",
+  "download_url": "https://mirror.hinamizawa.ai/api/v1/hinai/d/{set_id}n",
+  "set_info_url": "https://mirror.hinamizawa.ai/api/v1/hinai/s/{set_id}?pp=true"
+}

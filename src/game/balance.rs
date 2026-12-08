@@ -1,6 +1,8 @@
-use super::types::{Judgment, PrestigeRank, UpgradeDef, UpgradeId, Upgrades};
+use super::types::{
+    Grade, Judgment, MapRecord, PrestigeRank, UpgradeDef, UpgradeId, Upgrades,
+};
 
-pub const SAVE_VERSION: u32 = 3;
+pub const SAVE_VERSION: u32 = 4;
 pub const PLAYFIELD_W: f32 = 512.0;
 pub const PLAYFIELD_H: f32 = 384.0;
 
@@ -159,12 +161,12 @@ pub const UPGRADES: [UpgradeDef; 9] = [
     },
     UpgradeDef {
         id: UpgradeId::Relax,
-        name: "Relax",
-        description: "Idle helper at 25% efficiency",
-        base_cost: 2_000.0,
-        cost_growth: 2.4,
-        max_level: 8,
-        effect_per_level: 0.25,
+        name: "Relax Mastery",
+        description: "Reduce Relax PP penalty (−5% penalty / lv)",
+        base_cost: 150.0,
+        cost_growth: 1.55,
+        max_level: 10,
+        effect_per_level: 0.05,
     },
     UpgradeDef {
         id: UpgradeId::Autopilot,
@@ -177,12 +179,13 @@ pub const UPGRADES: [UpgradeDef; 9] = [
     },
 ];
 
-pub fn upgrade_def(id: UpgradeId) -> &'static UpgradeDef {
-    UPGRADES.iter().find(|u| u.id == id).expect("upgrade")
+/// Legacy endless-upgrade table only (not Auto* tree — use `auto_upgrade_def`).
+pub fn upgrade_def(id: UpgradeId) -> Option<&'static UpgradeDef> {
+    UPGRADES.iter().find(|u| u.id == id)
 }
 
 pub fn upgrade_cost(id: UpgradeId, level: u32) -> f64 {
-    let def = upgrade_def(id);
+    let def = upgrade_def(id).expect("legacy upgrade");
     (def.base_cost * def.cost_growth.powi(level as i32)).floor()
 }
 
@@ -190,7 +193,7 @@ pub fn upgrade_effect(id: UpgradeId, level: u32) -> f64 {
     if level == 0 {
         0.0
     } else {
-        upgrade_def(id).effect_per_level * level as f64
+        upgrade_def(id).expect("legacy upgrade").effect_per_level * level as f64
     }
 }
 
@@ -314,6 +317,90 @@ pub fn estimate_pp_per_sec(
     hits_per_sec * base * quality * idle * engage
 }
 
+/// Collection: +1% permanent PP per distinct map cleared, soft-capped.
+pub fn collection_multiplier(records: &std::collections::HashMap<String, MapRecord>) -> f64 {
+    let cleared = records.values().filter(|r| r.first_cleared || r.clears > 0).count() as f64;
+    1.0 + (cleared * 0.01).min(0.5)
+}
+
+/// Rank required to play a star rating without buying an unlock.
+pub fn required_rank_for_stars(stars: f64) -> PrestigeRank {
+    if stars < 2.0 {
+        PrestigeRank::D
+    } else if stars < 3.0 {
+        PrestigeRank::C
+    } else if stars < 4.5 {
+        PrestigeRank::B
+    } else if stars < 5.5 {
+        PrestigeRank::A
+    } else if stars < 6.5 {
+        PrestigeRank::S
+    } else {
+        PrestigeRank::Ss
+    }
+}
+
+pub fn map_unlock_cost(stars: f64) -> f64 {
+    (250.0 * stars.powf(1.6)).floor()
+}
+
+pub fn is_map_unlocked(
+    stars: f64,
+    key: &str,
+    rank: PrestigeRank,
+    unlocked_keys: &[String],
+) -> bool {
+    if unlocked_keys.iter().any(|k| k == key) {
+        return true;
+    }
+    rank.index() >= required_rank_for_stars(stars).index()
+}
+
+/// Per-hit PP scale from map stars + running accuracy (0..1).
+pub fn map_hit_pp_scale(stars: f64, accuracy_pct: f64) -> f64 {
+    let star = (0.65 + stars * 0.35).max(0.5);
+    let acc = (accuracy_pct / 100.0).clamp(0.0, 1.0);
+    let acc_factor = 0.55 + acc * 0.55;
+    star * acc_factor
+}
+
+/// Relax: starts at 50% PP; Relax Mastery upgrades raise toward 85%.
+pub fn relax_pp_mult(relax_level: u32) -> f64 {
+    (0.5 + upgrade_effect(UpgradeId::Relax, relax_level)).min(0.85)
+}
+
+pub fn first_clear_bonus_pp(stars: f64) -> f64 {
+    (40.0 + stars * 35.0).floor()
+}
+
+pub fn grade_clear_bonus_pp(grade: Grade, stars: f64, base_pp: f64) -> f64 {
+    let mult = grade.bonus_mult();
+    ((base_pp * (mult - 1.0)) + stars * 5.0 * (mult - 1.0)).max(0.0).floor()
+}
+
+/// Offline Auto rate: simulated Auto farming on average playlist difficulty.
+pub fn estimate_auto_pp_per_sec(
+    auto: &super::types::AutoUpgrades,
+    prestige: PrestigeRank,
+    collection: f64,
+    avg_stars: f64,
+) -> f64 {
+    let cap = super::auto::auto_star_cap(auto);
+    let playable = avg_stars.min(cap).max(1.0);
+    let hit_rate = 2.2 + auto.aim as f64 * 0.08;
+    let quality = 0.45 + auto.accuracy as f64 * 0.02;
+    let reliability = 1.0 - (0.28 - auto.reliability as f64 * 0.03).clamp(0.05, 0.6);
+    JUDGMENT_PP_300
+        * map_hit_pp_scale(playable, 80.0 + auto.accuracy as f64)
+        * super::auto::auto_pp_mult(auto)
+        * prestige_mult(prestige)
+        * collection
+        * hit_rate
+        * quality
+        * reliability
+        * 0.55
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +430,53 @@ mod tests {
         // 1×300 + 1×100 → (300+100)/(2*300) = 66.666...
         let a = accuracy_percent(1, 1, 0, 0);
         assert!((a - 66.666).abs() < 0.01);
+    }
+
+    #[test]
+    fn upgrade_def_covers_legacy_only() {
+        assert!(upgrade_def(UpgradeId::PpPerHit).is_some());
+        assert!(upgrade_def(UpgradeId::Autopilot).is_some());
+        assert!(upgrade_def(UpgradeId::AutoAccuracy).is_none());
+        assert!(upgrade_def(UpgradeId::AutoPlaylist).is_none());
+        assert_eq!(UPGRADES.len(), 9);
+    }
+
+    #[test]
+    fn required_rank_gates_by_stars() {
+        assert_eq!(required_rank_for_stars(1.5), PrestigeRank::D);
+        assert_eq!(required_rank_for_stars(2.5), PrestigeRank::C);
+        assert_eq!(required_rank_for_stars(4.0), PrestigeRank::B);
+        assert_eq!(required_rank_for_stars(5.0), PrestigeRank::A);
+        assert_eq!(required_rank_for_stars(6.0), PrestigeRank::S);
+        assert_eq!(required_rank_for_stars(7.0), PrestigeRank::Ss);
+    }
+
+    #[test]
+    fn map_unlock_honors_rank_or_purchase() {
+        assert!(is_map_unlocked(1.0, "a", PrestigeRank::D, &[]));
+        assert!(!is_map_unlocked(5.0, "hard", PrestigeRank::D, &[]));
+        assert!(is_map_unlocked(
+            5.0,
+            "hard",
+            PrestigeRank::D,
+            &["hard".into()]
+        ));
+        assert!(is_map_unlocked(5.0, "hard", PrestigeRank::A, &[]));
+    }
+
+    #[test]
+    fn collection_and_relax_progression() {
+        let mut records = std::collections::HashMap::new();
+        records.insert(
+            "m1".into(),
+            MapRecord {
+                first_cleared: true,
+                clears: 1,
+                ..Default::default()
+            },
+        );
+        assert!((collection_multiplier(&records) - 1.01).abs() < 1e-9);
+        assert!((relax_pp_mult(0) - 0.5).abs() < 1e-9);
+        assert!(relax_pp_mult(20) <= 0.85 + 1e-9);
     }
 }

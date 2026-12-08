@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +42,69 @@ impl PrestigeRank {
             Self::Ss => "SS",
         }
     }
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::D => 0,
+            Self::C => 1,
+            Self::B => 2,
+            Self::A => 3,
+            Self::S => 4,
+            Self::Ss => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Grade {
+    D,
+    C,
+    B,
+    A,
+    S,
+    Ss,
+}
+
+impl Grade {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::D => "D",
+            Self::C => "C",
+            Self::B => "B",
+            Self::A => "A",
+            Self::S => "S",
+            Self::Ss => "SS",
+        }
+    }
+
+    pub fn from_accuracy(acc: f64, misses: u64, has_100_or_50: bool) -> Self {
+        if misses == 0 && acc >= 100.0 {
+            Self::Ss
+        } else if misses == 0 && acc >= 95.0 && !has_100_or_50 {
+            Self::Ss
+        } else if misses == 0 && acc >= 95.0 {
+            Self::S
+        } else if acc >= 90.0 {
+            Self::A
+        } else if acc >= 80.0 {
+            Self::B
+        } else if acc >= 70.0 {
+            Self::C
+        } else {
+            Self::D
+        }
+    }
+
+    pub fn bonus_mult(self) -> f64 {
+        match self {
+            Self::Ss => 1.35,
+            Self::S => 1.2,
+            Self::A => 1.1,
+            Self::B => 1.05,
+            Self::C => 1.0,
+            Self::D => 0.9,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,15 +118,19 @@ pub enum UpgradeId {
     Auto,
     Relax,
     Autopilot,
+    // Auto tab tree (serialized only inside AutoUpgrades levels, not legacy Upgrades)
+    AutoAccuracy,
+    AutoReliability,
+    AutoAim,
+    AutoDiffCap,
+    AutoPlaylist,
 }
 
 #[derive(Clone, Debug)]
 pub struct HitCircle {
     pub id: u64,
-    /// Original pattern position in osu!pixels (before stack offset).
     pub base_x: f32,
     pub base_y: f32,
-    /// Display / hit position after stacking (osu!pixels).
     pub x: f32,
     pub y: f32,
     pub hit_at: f64,
@@ -123,6 +192,8 @@ pub struct Settings {
     pub key_z: String,
     pub key_x: String,
     pub reduced_motion: bool,
+    #[serde(default)]
+    pub music_volume: f32,
 }
 
 impl Default for Settings {
@@ -133,29 +204,18 @@ impl Default for Settings {
             key_z: "z".into(),
             key_x: "x".into(),
             reduced_motion: false,
+            music_volume: 0.45,
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Stats {
     pub hits300: u64,
     pub hits100: u64,
     pub hits50: u64,
     pub misses: u64,
     pub total_hits: u64,
-}
-
-impl Default for Stats {
-    fn default() -> Self {
-        Self {
-            hits300: 0,
-            hits100: 0,
-            hits50: 0,
-            misses: 0,
-            total_hits: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -199,6 +259,7 @@ impl Upgrades {
             UpgradeId::Auto => self.auto,
             UpgradeId::Relax => self.relax,
             UpgradeId::Autopilot => self.autopilot,
+            _ => 0,
         }
     }
 
@@ -213,8 +274,71 @@ impl Upgrades {
             UpgradeId::Auto => self.auto = v,
             UpgradeId::Relax => self.relax = v,
             UpgradeId::Autopilot => self.autopilot = v,
+            _ => {}
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AutoUpgrades {
+    pub accuracy: u32,
+    pub reliability: u32,
+    pub aim: u32,
+    pub difficulty_cap: u32,
+    pub playlist: u32,
+}
+
+impl AutoUpgrades {
+    pub fn get(&self, id: UpgradeId) -> u32 {
+        match id {
+            UpgradeId::AutoAccuracy => self.accuracy,
+            UpgradeId::AutoReliability => self.reliability,
+            UpgradeId::AutoAim => self.aim,
+            UpgradeId::AutoDiffCap => self.difficulty_cap,
+            UpgradeId::AutoPlaylist => self.playlist,
+            _ => 0,
+        }
+    }
+
+    pub fn set(&mut self, id: UpgradeId, v: u32) {
+        match id {
+            UpgradeId::AutoAccuracy => self.accuracy = v,
+            UpgradeId::AutoReliability => self.reliability = v,
+            UpgradeId::AutoAim => self.aim = v,
+            UpgradeId::AutoDiffCap => self.difficulty_cap = v,
+            UpgradeId::AutoPlaylist => self.playlist = v,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MapRecord {
+    pub best_grade: Grade,
+    pub best_acc: f64,
+    pub best_combo: u32,
+    pub clears: u32,
+    pub first_cleared: bool,
+    pub total_pp_from_map: f64,
+}
+
+impl Default for MapRecord {
+    fn default() -> Self {
+        Self {
+            best_grade: Grade::D,
+            best_acc: 0.0,
+            best_combo: 0,
+            clears: 0,
+            first_cleared: false,
+            total_pp_from_map: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SeenHints {
+    pub relax: bool,
+    pub auto: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,6 +354,25 @@ pub struct SaveData {
     pub settings: Settings,
     pub stats: Stats,
     pub last_save_at: u64,
+    /// Per-map grades / clears — permanent across prestige.
+    #[serde(default)]
+    pub map_records: HashMap<String, MapRecord>,
+    /// Auto tab upgrades — kept across prestige.
+    #[serde(default)]
+    pub auto_upgrades: AutoUpgrades,
+    /// Map keys unlocked by spending PP (bypass rank gate).
+    #[serde(default)]
+    pub unlocked_map_keys: Vec<String>,
+    /// Ordered Auto playlist of map keys.
+    #[serde(default)]
+    pub auto_playlist: Vec<String>,
+    #[serde(default)]
+    pub seen_hints: SeenHints,
+    /// Session preference persisted lightly.
+    #[serde(default)]
+    pub prefer_relax: bool,
+    #[serde(default)]
+    pub auto_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -237,4 +380,23 @@ pub struct OfflineSummary {
     pub away_ms: u64,
     pub earned_pp: f64,
     pub estimated_hits: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MapResults {
+    pub map_key: String,
+    pub title: String,
+    pub version: String,
+    pub stars: f64,
+    pub accuracy: f64,
+    pub max_combo: u32,
+    pub grade: Grade,
+    pub hits300: u64,
+    pub hits100: u64,
+    pub hits50: u64,
+    pub misses: u64,
+    pub pp_earned: f64,
+    pub first_clear_bonus: f64,
+    pub grade_bonus_pp: f64,
+    pub was_first_clear: bool,
 }
