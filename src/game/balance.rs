@@ -162,7 +162,7 @@ pub const UPGRADES: [UpgradeDef; 9] = [
     UpgradeDef {
         id: UpgradeId::Relax,
         name: "Relax Mastery",
-        description: "Reduce Relax PP penalty (−5% penalty / lv)",
+        description: "Reduce Relax PP penalty (−5% / lv, soft-capped)",
         base_cost: 150.0,
         cost_growth: 1.55,
         max_level: 10,
@@ -360,9 +360,21 @@ pub fn map_hit_pp_scale(stars: f64, accuracy_pct: f64) -> f64 {
     star * acc_factor
 }
 
-/// Relax: starts at 50% PP; Relax Mastery upgrades raise toward 85%.
+/// Mid-game gate: Relax unlocks after first prestige (Rank C).
+/// Economy agent: fold into a central unlock table if one appears.
+pub const RELAX_UNLOCK_RANK: PrestigeRank = PrestigeRank::C;
+
+pub fn is_relax_unlocked(rank: PrestigeRank) -> bool {
+    rank.index() >= RELAX_UNLOCK_RANK.index()
+}
+
+/// Relax PP share vs manual: base 50%, mastery soft-caps well below 100% so
+/// aiming yourself stays the best PP source even at max Relax Mastery.
+pub const RELAX_PP_MULT_BASE: f64 = 0.50;
+pub const RELAX_PP_MULT_CAP: f64 = 0.65;
+
 pub fn relax_pp_mult(relax_level: u32) -> f64 {
-    (0.5 + upgrade_effect(UpgradeId::Relax, relax_level)).min(0.85)
+    (RELAX_PP_MULT_BASE + upgrade_effect(UpgradeId::Relax, relax_level)).min(RELAX_PP_MULT_CAP)
 }
 
 pub fn first_clear_bonus_pp(stars: f64) -> f64 {
@@ -472,7 +484,11 @@ mod tests {
             },
         );
         assert!((collection_multiplier(&records) - 1.01).abs() < 1e-9);
-        assert!((relax_pp_mult(0) - 0.5).abs() < 1e-9);
-        assert!(relax_pp_mult(20) <= 0.85 + 1e-9);
+        assert!((relax_pp_mult(0) - RELAX_PP_MULT_BASE).abs() < 1e-9);
+        assert!(relax_pp_mult(20) <= RELAX_PP_MULT_CAP + 1e-9);
+        assert!(relax_pp_mult(10) < 1.0);
+        assert!(!is_relax_unlocked(PrestigeRank::D));
+        assert!(is_relax_unlocked(PrestigeRank::C));
+        assert!(is_relax_unlocked(PrestigeRank::B));
     }
 }

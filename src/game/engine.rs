@@ -10,11 +10,11 @@ use super::auto::{
 use super::balance::{
     approach_ms, collection_multiplier, combo_multiplier, cs_radius_osu, current_bpm,
     estimate_auto_pp_per_sec, estimate_pp_per_sec, first_clear_bonus_pp, grade_clear_bonus_pp,
-    hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked,
+    hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked, is_relax_unlocked,
     judgment_base_pp, map_hit_pp_scale, map_unlock_cost, next_prestige, preempt_ms_from_ar,
     prestige_cost, prestige_mult, relax_pp_mult, required_rank_for_stars, upgrade_cost,
     upgrade_effect, visual_radius_osu, FIXED_CS, MAX_ACTIVE_CIRCLES, PLAYFIELD_H, PLAYFIELD_W,
-    UPGRADES,
+    RELAX_UNLOCK_RANK, UPGRADES,
 };
 use super::patterns::{schedule_next_pattern, ScheduledNote, SequencerState};
 use super::save::{
@@ -142,7 +142,11 @@ impl Game {
             pending = Some(summary);
         }
 
-        let prefer_relax = save.prefer_relax;
+        let relax_ok = is_relax_unlocked(save.prestige_rank);
+        let prefer_relax = save.prefer_relax && relax_ok;
+        if save.prefer_relax && !relax_ok {
+            save.prefer_relax = false;
+        }
         Self {
             save,
             circles: Vec::new(),
@@ -336,8 +340,11 @@ impl Game {
         });
 
         // Relax: auto-click when cursor is over a circle near perfect timing.
-        if self.relax_enabled && !self.save.auto_enabled {
+        if self.relax_enabled && self.relax_unlocked() && !self.save.auto_enabled {
             self.relax_tick(now);
+        } else if self.relax_enabled && !self.relax_unlocked() {
+            self.relax_enabled = false;
+            self.save.prefer_relax = false;
         }
 
         // Full Auto on maps / endless
@@ -1065,7 +1072,21 @@ impl Game {
         auto_playlist_slots(&self.save.auto_upgrades)
     }
 
+    pub fn relax_unlocked(&self) -> bool {
+        is_relax_unlocked(self.save.prestige_rank)
+    }
+
+    pub fn relax_unlock_rank(&self) -> PrestigeRank {
+        RELAX_UNLOCK_RANK
+    }
+
     pub fn toggle_relax(&mut self) {
+        if !self.relax_unlocked() {
+            self.relax_enabled = false;
+            self.save.prefer_relax = false;
+            self.persist();
+            return;
+        }
         self.relax_enabled = !self.relax_enabled;
         self.save.prefer_relax = self.relax_enabled;
         if self.relax_enabled && !self.save.seen_hints.relax {
