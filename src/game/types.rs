@@ -194,6 +194,16 @@ pub struct Settings {
     pub reduced_motion: bool,
     #[serde(default)]
     pub music_volume: f32,
+    /// Global audio/visual offset in ms. Positive = hit later relative to song.
+    #[serde(default)]
+    pub audio_offset_ms: i32,
+    /// Prefer uncapped / non-vsync refresh when the backend allows it.
+    #[serde(default = "default_true")]
+    pub uncapped_refresh: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -205,6 +215,8 @@ impl Default for Settings {
             key_x: "x".into(),
             reduced_motion: false,
             music_volume: 0.45,
+            audio_offset_ms: 0,
+            uncapped_refresh: true,
         }
     }
 }

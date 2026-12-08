@@ -80,7 +80,8 @@ impl OsuIdleApp {
                 );
 
                 if !self.paused {
-                    if let Some(pos) = response.hover_pos() {
+                    // Raw pointer → osu! coords; no smoothing/lerp for human cursor.
+                    if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
                         if play.contains(pos) {
                             let (ox, oy) = self.game.to_osu(pos);
                             self.game.cursor_x = ox;
@@ -90,35 +91,9 @@ impl OsuIdleApp {
                             self.game.cursor_in_field = false;
                         }
                     }
-
-                    if !self.game.save.auto_enabled {
-                        if response.clicked() {
-                            if let Some(pos) = response.interact_pointer_pos() {
-                                let (ox, oy) = self.game.to_osu(pos);
-                                self.game.cursor_x = ox;
-                                self.game.cursor_y = oy;
-                            }
-                            self.game.key_pressed = true;
-                            self.game.try_hit(now);
-                        }
-                        if response.drag_stopped() || ctx.input(|i| i.pointer.any_released()) {
-                            self.game.key_pressed = false;
-                        }
-
-                        let pressed_hit = ctx.input(|i| {
-                            i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::X)
-                        });
-                        let released_hit = ctx.input(|i| {
-                            i.key_released(egui::Key::Z) || i.key_released(egui::Key::X)
-                        });
-                        if pressed_hit {
-                            self.game.key_pressed = true;
-                            self.game.try_hit(now);
-                        }
-                        if released_hit {
-                            self.game.key_pressed = false;
-                        }
-                    }
+                    // Key / click hits are handled in App::update via poll_hit_input
+                    // (high-res Instant → map clock) before the simulation step.
+                    let _ = response;
                 }
 
                 self.draw_playfield(&painter, play, now);

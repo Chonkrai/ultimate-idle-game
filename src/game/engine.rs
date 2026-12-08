@@ -179,14 +179,17 @@ impl Game {
     }
 
     pub fn set_playfield_layout(&mut self, screen_rect: egui::Rect) {
-        let sx = screen_rect.width() / PLAYFIELD_W;
-        let sy = screen_rect.height() / PLAYFIELD_H;
+        use super::balance::PLAYFIELD_MARGIN_FRAC;
+        let margin = screen_rect.width().min(screen_rect.height()) * PLAYFIELD_MARGIN_FRAC;
+        let inner = screen_rect.shrink(margin);
+        let sx = inner.width() / PLAYFIELD_W;
+        let sy = inner.height() / PLAYFIELD_H;
         self.scale = sx.min(sy);
         let pw = PLAYFIELD_W * self.scale;
         let ph = PLAYFIELD_H * self.scale;
         self.origin = (
-            screen_rect.min.x + (screen_rect.width() - pw) * 0.5,
-            screen_rect.min.y + (screen_rect.height() - ph) * 0.5,
+            inner.min.x + (inner.width() - pw) * 0.5,
+            inner.min.y + (inner.height() - ph) * 0.5,
         );
     }
 
@@ -252,8 +255,17 @@ impl Game {
         }
     }
 
+    pub fn fade_in_ms(&self) -> f64 {
+        super::balance::fade_in_ms_from_ar(self.map_ar())
+    }
+
     pub fn windows(&self) -> super::balance::HitWindow {
         hit_windows_for_od(self.map_od())
+    }
+
+    /// Audio offset (ms) from settings — positive delays hit timing relative to audio.
+    pub fn audio_offset_ms(&self) -> f64 {
+        self.save.settings.audio_offset_ms as f64
     }
 
     pub fn start_sequencer(&mut self, now: f64) {
@@ -512,6 +524,8 @@ impl Game {
         self.circles.iter().filter(|c| !c.hit && !c.missed).count()
     }
 
+    /// Human keydown / click. Note-lock: only the earliest unhit circle is hittable.
+    /// Too early (before hit_at − miss) → ignored. Inside miss but outside 50 → Miss.
     pub fn try_hit(&mut self, now: f64) {
         if self.save.auto_enabled {
             return; // human input ignored while full Auto runs
@@ -520,36 +534,58 @@ impl Game {
         let windows = self.windows();
         let (cx, cy) = (self.cursor_x, self.cursor_y);
 
-        let mut best: Option<usize> = None;
-        let mut best_time = f64::INFINITY;
-        for (i, c) in self.circles.iter().enumerate() {
-            if c.hit || c.missed {
-                continue;
-            }
-            let dx = cx - c.x;
-            let dy = cy - c.y;
-            if dx * dx + dy * dy <= radius * radius && c.hit_at < best_time {
-                best_time = c.hit_at;
-                best = Some(i);
-            }
-        }
-        let Some(i) = best else { return };
+        // Note lock: earliest unhit object only.
+        let Some(i) = self
+            .circles
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.hit && !c.missed)
+            .min_by(|(_, a), (_, b)| {
+                a.hit_at
+                    .partial_cmp(&b.hit_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+        else {
+            return;
+        };
+
         let hit_at = self.circles[i].hit_at;
-        let id = self.circles[i].id;
-        let err = (now - hit_at).abs();
-        if err > windows.ok {
+        let delta = now - hit_at; // negative = early
+        let err = delta.abs();
+
+        // Before the miss window opens: press does nothing.
+        if delta < -windows.miss {
             return;
         }
+
+        let dx = cx - self.circles[i].x;
+        let dy = cy - self.circles[i].y;
+        if dx * dx + dy * dy > radius * radius {
+            return;
+        }
+
+        let id = self.circles[i].id;
         let judgment = if err <= windows.perfect {
             Judgment::Perfect
         } else if err <= windows.good {
             Judgment::Good
-        } else {
+        } else if err <= windows.ok {
             Judgment::Ok
+        } else if err <= windows.miss {
+            Judgment::Miss
+        } else {
+            // Past miss window — already expired via update; ignore stray press.
+            return;
         };
 
-        self.circles[i].hit = true;
-        self.circles[i].missed = false;
+        if judgment == Judgment::Miss {
+            self.circles[i].hit = false;
+            self.circles[i].missed = true;
+        } else {
+            self.circles[i].hit = true;
+            self.circles[i].missed = false;
+        }
         self.apply_judgment_id(id, judgment, now, HitSource::Human);
     }
 
@@ -1139,6 +1175,8 @@ pub fn format_num(n: f64) -> String {
     }
 }
 
+/// Fallback combo colours when no skin.ini is loaded (skin module owns the live palette).
+#[allow(dead_code)]
 pub const COMBO_COLORS: [[u8; 4]; 5] = [
     [56, 189, 248, 255],
     [232, 121, 249, 255],
@@ -1146,3 +1184,81 @@ pub const COMBO_COLORS: [[u8; 4]; 5] = [
     [251, 146, 60, 255],
     [129, 140, 248, 255],
 ];
+
+#[cfg(test)]
+mod hit_feel_tests {
+    use super::*;
+    use crate::game::types::HitCircle;
+
+    fn push_circle(game: &mut Game, id: u64, x: f32, y: f32, hit_at: f64) {
+        let miss = game.windows().miss;
+        game.circles.push(HitCircle {
+            id,
+            base_x: x,
+            base_y: y,
+            x,
+            y,
+            hit_at,
+            expire_at: hit_at + miss,
+            hit: false,
+            missed: false,
+            stack_height: 0,
+            combo_color: 0,
+        });
+    }
+
+    #[test]
+    fn note_lock_ignores_later_circle_under_cursor() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 200.0;
+        game.cursor_y = 200.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0); // earliest, cursor not on it
+        push_circle(&mut game, 2, 200.0, 200.0, 1100.0); // later, under cursor
+        game.try_hit(1100.0);
+        assert!(!game.circles[0].hit && !game.circles[0].missed);
+        assert!(!game.circles[1].hit && !game.circles[1].missed);
+    }
+
+    #[test]
+    fn early_outside_miss_window_is_ignored() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        let miss = game.windows().miss;
+        game.try_hit(1000.0 - miss - 10.0);
+        assert!(!game.circles[0].hit && !game.circles[0].missed);
+    }
+
+    #[test]
+    fn press_inside_miss_outside_50_is_miss() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        let ok = game.windows().ok;
+        // Just outside 50 window, still inside miss.
+        game.try_hit(1000.0 + ok + 5.0);
+        assert!(game.circles[0].missed);
+        assert!(!game.circles[0].hit);
+    }
+
+    #[test]
+    fn perfect_window_registers_hit() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        game.try_hit(1000.0);
+        assert!(game.circles[0].hit);
+        assert!(!game.circles[0].missed);
+    }
+}

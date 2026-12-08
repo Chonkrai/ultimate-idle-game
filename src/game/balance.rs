@@ -9,12 +9,15 @@ pub const PLAYFIELD_H: f32 = 384.0;
 /// Fixed CS for hit circles (osu! Circle Size 4).
 pub const FIXED_CS: f32 = 4.0;
 
-/// osu! wiki: r = (54.4 - 4.48 * CS) * 1.00041  (osu!pixels)
+/// Inset fraction when fitting the 512×384 playfield into the window.
+pub const PLAYFIELD_MARGIN_FRAC: f32 = 0.08;
+
+/// osu! stable: r = 54.4 − 4.48 × CS (osu!pixels)
 pub fn cs_radius_osu(cs: f32) -> f32 {
-    (54.4 - 4.48 * cs) * 1.00041
+    54.4 - 4.48 * cs
 }
 
-/// CS4 radius in osu!pixels ≈ 36.495
+/// CS4 radius in osu!pixels = 36.48
 pub fn base_cs4_radius_osu() -> f32 {
     cs_radius_osu(FIXED_CS)
 }
@@ -41,9 +44,10 @@ pub struct HitWindow {
     pub perfect: f64,
     /// |Δt| ≤ this → 100
     pub good: f64,
-    /// |Δt| ≤ this → 50; outside this window a press does nothing
+    /// |Δt| ≤ this → 50
     pub ok: f64,
-    /// Object expires (miss) past hit_at + ok (same as HitWindow50 in lazer)
+    /// Stable HitWindowMiss (400 ms). Press inside miss but outside 50 → Miss;
+    /// earlier than hit_at − miss → ignored. Object expires at hit_at + miss.
     pub miss: f64,
 }
 
@@ -222,9 +226,22 @@ pub fn preempt_ms_from_ar(ar: f64) -> f64 {
     let a = ar.clamp(0.0, MAX_AR);
     if a < 5.0 {
         1200.0 + 600.0 * (5.0 - a) / 5.0
+    } else if (a - 5.0).abs() < f64::EPSILON {
+        1200.0
     } else {
         1200.0 - 750.0 * (a - 5.0) / 5.0
     }
+}
+
+/// osu! stable fade-in duration from AR (ms).
+pub fn fade_in_ms_from_ar(ar: f64) -> f64 {
+    let a = ar.clamp(0.0, MAX_AR);
+    let ms = if a < 5.0 {
+        800.0 + 400.0 * (5.0 - a) / 5.0
+    } else {
+        800.0 - 500.0 * (a - 5.0) / 5.0
+    };
+    ms.max(0.0)
 }
 
 pub fn approach_ms(level: u32) -> f64 {
@@ -235,8 +252,11 @@ pub fn current_bpm(tempo_level: u32) -> f64 {
     BASE_BPM + upgrade_effect(UpgradeId::Tempo, tempo_level)
 }
 
-/// osu! / lazer OD hit windows (ms half-windows from hit time):
-/// 300 = 80 − 6·OD, 100 = 140 − 8·OD, 50 = 200 − 10·OD.
+/// Stable HitWindowMiss — fixed 400 ms half-window (osu!standard).
+pub const HIT_WINDOW_MISS_MS: f64 = 400.0;
+
+/// osu! stable OD hit windows (ms half-windows from hit time):
+/// 300 = 80 − 6·OD, 100 = 140 − 8·OD, 50 = 200 − 10·OD, miss = 400.
 pub fn hit_windows_for_od(od: f64) -> HitWindow {
     let od = od.clamp(0.0, 10.0);
     let perfect = 80.0 - 6.0 * od;
@@ -246,7 +266,7 @@ pub fn hit_windows_for_od(od: f64) -> HitWindow {
         perfect,
         good,
         ok,
-        miss: ok,
+        miss: HIT_WINDOW_MISS_MS,
     }
 }
 
@@ -402,18 +422,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cs4_radius_matches_wiki() {
+    fn cs4_radius_matches_stable() {
         let r = base_cs4_radius_osu();
-        assert!((r - 36.495).abs() < 0.02, "got {r}");
+        assert!((r - 36.48).abs() < 0.01, "got {r}");
     }
 
     #[test]
-    fn od6_hit_windows_match_wiki() {
+    fn od6_hit_windows_match_stable() {
         let w = hit_windows_for_od(6.0);
         assert!((w.perfect - 44.0).abs() < 0.01);
         assert!((w.good - 92.0).abs() < 0.01);
         assert!((w.ok - 140.0).abs() < 0.01);
-        assert!((w.miss - w.ok).abs() < 0.01);
+        assert!((w.miss - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn preempt_and_fade_in_ar_breakpoints() {
+        assert!((preempt_ms_from_ar(5.0) - 1200.0).abs() < 0.01);
+        assert!((preempt_ms_from_ar(0.0) - 1800.0).abs() < 0.01);
+        assert!((preempt_ms_from_ar(10.0) - 450.0).abs() < 0.01);
+        assert!((fade_in_ms_from_ar(5.0) - 800.0).abs() < 0.01);
+        assert!((fade_in_ms_from_ar(0.0) - 1200.0).abs() < 0.01);
+        assert!((fade_in_ms_from_ar(10.0) - 300.0).abs() < 0.01);
     }
 
     #[test]

@@ -755,7 +755,7 @@ impl OsuIdleApp {
 
     pub(crate) fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Settings");
-        page_subtitle(ui, "Audio, motion, and local preferences.");
+        page_subtitle(ui, "Audio, motion, offset, and local preferences.");
         ui.add_space(8.0);
 
         theme::glass_frame().show(ui, |ui| {
@@ -789,11 +789,64 @@ impl OsuIdleApp {
                 self.game.save.settings.reduced_motion = rm;
                 self.game.persist();
             }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Universal offset").strong());
+            let mut offset = self.game.save.settings.audio_offset_ms;
+            if ui
+                .add(
+                    egui::Slider::new(&mut offset, -150..=150)
+                        .text("ms")
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                self.game.save.settings.audio_offset_ms = offset;
+                self.game.persist();
+            }
+            ui.label(
+                RichText::new("Positive = hit objects later relative to the song (stable-style).")
+                    .small()
+                    .color(MUTED),
+            );
+
+            ui.horizontal(|ui| {
+                if self.offset_cal.active {
+                    if ghost_button(ui, "Stop calibration").clicked() {
+                        self.offset_cal.active = false;
+                        self.offset_cal.samples.clear();
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Tap Z/X with the ticks… ({}/8)",
+                            self.offset_cal.samples.len()
+                        ))
+                        .color(ACCENT),
+                    );
+                } else if primary_button(ui, "Calibrate offset").clicked() {
+                    self.offset_cal = super::OffsetCalibrator {
+                        active: true,
+                        next_tick: std::time::Instant::now(),
+                        interval_ms: 500,
+                        samples: Vec::new(),
+                        last_tick_at: std::time::Instant::now(),
+                    };
+                    self.status = "Metronome on — tap Z/X on each tick.".into();
+                }
+            });
+
             ui.add_space(8.0);
-            ui.label(RichText::new("Keys: Z / X (or click) to hit").color(MUTED));
+            ui.label(RichText::new("Keys: Z / X (or click) to hit — one hit per keydown").color(MUTED));
+            if let Some(skin) = &self.skin {
+                ui.label(
+                    RichText::new(format!("Skin: {}", skin.config.name))
+                        .small()
+                        .color(MUTED),
+                );
+            }
             ui.label(
                 RichText::new(format!(
-                    "CS radius: {:.2} osu!px  ·  scale {:.2}",
+                    "CS radius: {:.2} osu!px  ·  scale {:.2}  ·  refresh uncapped",
                     if self.game.mode == PlayMode::Map {
                         self.game.visual_radius_osu_current()
                     } else {

@@ -4,8 +4,10 @@ mod playfield;
 mod results;
 mod util;
 
+use std::time::Instant;
+
 use eframe::egui;
-use egui::{RichText, TextureHandle};
+use egui::{RichText, TextureHandle, ViewportCommand};
 
 use crate::audio::AudioEngine;
 use crate::beatmap::mirror::{MirrorConfig, MirrorSearchHit};
@@ -35,6 +37,29 @@ enum HubTab {
     Settings,
 }
 
+/// Metronome offset calibration (Settings).
+pub(crate) struct OffsetCalibrator {
+    pub(crate) active: bool,
+    /// Expected tick times in Instant.
+    pub(crate) next_tick: Instant,
+    pub(crate) interval_ms: u64,
+    /// Signed errors (tap − tick) in ms.
+    pub(crate) samples: Vec<f64>,
+    pub(crate) last_tick_at: Instant,
+}
+
+impl Default for OffsetCalibrator {
+    fn default() -> Self {
+        Self {
+            active: false,
+            next_tick: Instant::now(),
+            interval_ms: 500,
+            samples: Vec::new(),
+            last_tick_at: Instant::now(),
+        }
+    }
+}
+
 pub struct OsuIdleApp {
     game: Game,
     audio: AudioEngine,
@@ -59,6 +84,13 @@ pub struct OsuIdleApp {
     visuals_applied: bool,
     /// Active only in map play; drives audio-synced gameplay time.
     map_clock: Option<MapClock>,
+    /// Per-key edge tracking so holds never re-fire hits.
+    key_z_down: bool,
+    key_x_down: bool,
+    offset_cal: OffsetCalibrator,
+    /// High-res anchor: Instant ↔ egui wall_ms.
+    wall_anchor_instant: Instant,
+    wall_anchor_ms: f64,
 }
 
 impl Default for OsuIdleApp {
@@ -96,6 +128,165 @@ impl Default for OsuIdleApp {
             show_auto_hint,
             visuals_applied: false,
             map_clock: None,
+            key_z_down: false,
+            key_x_down: false,
+            offset_cal: OffsetCalibrator::default(),
+            wall_anchor_instant: Instant::now(),
+            wall_anchor_ms: 0.0,
+        }
+    }
+}
+
+impl OsuIdleApp {
+    fn sync_wall_anchor(&mut self, wall_ms: f64) {
+        self.wall_anchor_instant = Instant::now();
+        self.wall_anchor_ms = wall_ms;
+    }
+
+    /// Convert Instant to egui-equivalent wall ms using the frame anchor.
+    fn instant_to_wall_ms(&self, t: Instant) -> f64 {
+        let delta = t
+            .saturating_duration_since(self.wall_anchor_instant)
+            .as_secs_f64()
+            * 1000.0;
+        self.wall_anchor_ms + delta
+    }
+
+    fn gameplay_now(&mut self, wall_now: f64) -> f64 {
+        let offset = self.game.audio_offset_ms();
+        match self.screen {
+            Screen::Playing if self.game.mode == PlayMode::Map => {
+                if self.paused {
+                    self.map_clock
+                        .as_ref()
+                        .map(|c| c.last_now_ms())
+                        .unwrap_or(self.last_time)
+                } else if let Some(clock) = self.map_clock.as_mut() {
+                    clock.now_ms(wall_now, &self.music, offset)
+                } else {
+                    self.music.position_ms() - offset
+                }
+            }
+            _ => wall_now,
+        }
+    }
+
+    /// Immediate keydown / click hits using high-res Instant → map clock.
+    fn poll_hit_input(&mut self, ctx: &egui::Context, wall_now: f64) {
+        if self.paused || self.game.save.auto_enabled {
+            return;
+        }
+
+        let z_down = ctx.input(|i| i.key_down(egui::Key::Z));
+        let x_down = ctx.input(|i| i.key_down(egui::Key::X));
+        let z_edge = z_down && !self.key_z_down;
+        let x_edge = x_down && !self.key_x_down;
+        self.key_z_down = z_down;
+        self.key_x_down = x_down;
+
+        let (click, pointer_pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.latest_pos()));
+
+        if !(z_edge || x_edge || click) {
+            if !z_down && !x_down && !ctx.input(|i| i.pointer.primary_down()) {
+                self.game.key_pressed = false;
+            }
+            return;
+        }
+
+        // Keep cursor synced on click so the hit uses the press position.
+        if let Some(pos) = pointer_pos {
+            let (ox, oy) = self.game.to_osu(pos);
+            // Only update when roughly over the playfield (margin of error OK).
+            if ox >= -32.0 && oy >= -32.0 && ox <= 512.0 + 32.0 && oy <= 384.0 + 32.0 {
+                self.game.cursor_x = ox;
+                self.game.cursor_y = oy;
+                self.game.cursor_in_field = true;
+            }
+        }
+
+        let press_instant = Instant::now();
+        let press_wall = self.instant_to_wall_ms(press_instant);
+        let offset = self.game.audio_offset_ms();
+        let hit_now = if self.game.mode == PlayMode::Map {
+            if let Some(clock) = self.map_clock.as_ref() {
+                clock.wall_to_map_ms(press_wall, &self.music, offset)
+            } else {
+                self.gameplay_now_readonly(wall_now)
+            }
+        } else {
+            press_wall
+        };
+
+        self.game.key_pressed = true;
+        self.game.try_hit(hit_now);
+        if let Some(j) = self.game.take_hit_sound() {
+            self.audio.play(j);
+        }
+    }
+
+    fn gameplay_now_readonly(&self, wall_now: f64) -> f64 {
+        let offset = self.game.audio_offset_ms();
+        if self.game.mode == PlayMode::Map {
+            self.map_clock
+                .as_ref()
+                .map(|c| c.last_now_ms())
+                .unwrap_or_else(|| self.music.position_ms() - offset)
+        } else {
+            wall_now
+        }
+    }
+
+    fn tick_offset_calibrator(&mut self, ctx: &egui::Context) {
+        if !self.offset_cal.active {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.offset_cal.next_tick {
+            self.audio.play_tick();
+            self.offset_cal.last_tick_at = now;
+            self.offset_cal.next_tick =
+                now + std::time::Duration::from_millis(self.offset_cal.interval_ms);
+        }
+
+        let tapped = ctx.input(|i| {
+            i.key_pressed(egui::Key::Z)
+                || i.key_pressed(egui::Key::X)
+                || i.pointer.primary_pressed()
+        });
+        if tapped {
+            let err = now
+                .saturating_duration_since(self.offset_cal.last_tick_at)
+                .as_secs_f64()
+                * 1000.0;
+            // If we're closer to the upcoming tick, treat as early (negative).
+            let to_next = self
+                .offset_cal
+                .next_tick
+                .saturating_duration_since(now)
+                .as_secs_f64()
+                * 1000.0;
+            let signed = if to_next < err {
+                -to_next
+            } else {
+                err
+            };
+            self.offset_cal.samples.push(signed);
+            if self.offset_cal.samples.len() >= 8 {
+                let mean = self.offset_cal.samples.iter().sum::<f64>()
+                    / self.offset_cal.samples.len() as f64;
+                // Positive mean = taps late vs audio → increase offset so visuals lag audio less
+                // relative to input (stable: offset shifts audio timeline).
+                let suggested = mean.round() as i32;
+                self.game.save.settings.audio_offset_ms = suggested.clamp(-250, 250);
+                self.game.persist();
+                self.status = format!(
+                    "Calibration applied: {} ms (avg of {} taps)",
+                    self.game.save.settings.audio_offset_ms,
+                    self.offset_cal.samples.len()
+                );
+                self.offset_cal.active = false;
+                self.offset_cal.samples.clear();
+            }
         }
     }
 }
@@ -111,6 +302,7 @@ impl eframe::App for OsuIdleApp {
         }
 
         let wall_now = ctx.input(|i| i.time) * 1000.0;
+        self.sync_wall_anchor(wall_now);
         self.game.window_focused = ctx.input(|i| i.focused);
 
         // Start delayed audio after AudioLeadIn.
@@ -128,7 +320,6 @@ impl eframe::App for OsuIdleApp {
                                 self.last_time = 0.0;
                             }
                             Err(e) => {
-                                // Fall back: mark started and run on wall timeline.
                                 self.status = format!("Audio: {e}");
                                 clock.mark_audio_started();
                                 self.last_time = 0.0;
@@ -139,21 +330,7 @@ impl eframe::App for OsuIdleApp {
             }
         }
 
-        let now = match self.screen {
-            Screen::Playing if self.game.mode == PlayMode::Map => {
-                if self.paused {
-                    self.map_clock
-                        .as_ref()
-                        .map(|c| c.last_now_ms())
-                        .unwrap_or(self.last_time)
-                } else if let Some(clock) = self.map_clock.as_mut() {
-                    clock.now_ms(wall_now, &self.music)
-                } else {
-                    self.music.position_ms()
-                }
-            }
-            _ => wall_now,
-        };
+        let now = self.gameplay_now(wall_now);
 
         if !self.started {
             self.game.start_sequencer(wall_now);
@@ -168,11 +345,14 @@ impl eframe::App for OsuIdleApp {
             }
 
             if !self.paused {
-                // Absolute audio timeline — allow larger catch-up after stalls, still capped.
+                // Hit input before simulation so presses aren't delayed a frame behind update.
+                self.poll_hit_input(ctx, wall_now);
+
                 let dt = (now - self.last_time).clamp(0.0, 250.0);
                 self.last_time = now;
                 self.game.update(dt, now);
 
+                // Relax / auto / expire hitsounds.
                 if let Some(j) = self.game.take_hit_sound() {
                     self.audio.play(j);
                 }
@@ -185,7 +365,6 @@ impl eframe::App for OsuIdleApp {
                     self.screen = Screen::Results(results);
                 }
             } else {
-                // Keep last_time pinned so resume doesn't jump the clock.
                 if self.game.mode != PlayMode::Map {
                     self.last_time = now;
                 }
@@ -193,6 +372,16 @@ impl eframe::App for OsuIdleApp {
         } else {
             self.last_time = now;
             self.paused = false;
+            self.key_z_down = false;
+            self.key_x_down = false;
+            self.tick_offset_calibrator(ctx);
+        }
+
+        // Hide OS cursor over the playfield while playing (game draws skin cursor).
+        if matches!(self.screen, Screen::Playing) && self.game.cursor_in_field {
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
         }
 
         ctx.request_repaint();
