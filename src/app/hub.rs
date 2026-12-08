@@ -1,0 +1,839 @@
+use eframe::egui;
+use egui::{Color32, RichText, Stroke, Vec2};
+
+use crate::beatmap::mirror::{download_set_to_cache, search_mirror};
+use crate::game::balance::visual_radius_osu;
+use crate::game::engine::{format_num, Game, PlayMode};
+use crate::game::types::UpgradeId;
+use crate::ui::theme::{self, ACCENT, BG_WELL, GOLD, MUTED, TEXT, TEXT_DIM};
+use crate::ui::widgets::{
+    ghost_button, metric_chip, nav_item, page_subtitle, page_title, pill_toggle, primary_button,
+    section_title, upgrade_buy_row, BuyAction,
+};
+
+use super::util::{format_length, upgrade_effect_blurb};
+use super::{HubTab, OsuIdleApp, Screen};
+
+impl OsuIdleApp {
+    pub(crate) fn auto_unlocked(&self) -> bool {
+        let a = &self.game.save.auto_upgrades;
+        self.game.save.auto_enabled
+            || a.accuracy > 0
+            || a.reliability > 0
+            || a.aim > 0
+            || a.difficulty_cap > 0
+            || a.playlist > 0
+            || self.game.save.prestige_rank.index() >= 2
+    }
+
+    pub(crate) fn draw_hub(&mut self, ctx: &egui::Context, now: f64) {
+        egui::SidePanel::left("hub_sidebar")
+            .exact_width(228.0)
+            .resizable(false)
+            .frame(theme::panel_frame())
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("osu! Idle")
+                        .strong()
+                        .size(theme::FONT_TITLE)
+                        .color(ACCENT),
+                );
+                ui.label(
+                    RichText::new("idle · maps · auto")
+                        .size(theme::FONT_CAPTION)
+                        .color(MUTED),
+                );
+                ui.add_space(theme::SPACE_MD);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    metric_chip(ui, "PP", format_num(self.game.save.pp), true);
+                    metric_chip(
+                        ui,
+                        "PP/s",
+                        format_num(self.game.displayed_pps()),
+                        false,
+                    );
+                });
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                for (tab, label) in [
+                    (HubTab::Songs, "Songs"),
+                    (HubTab::Upgrades, "Upgrades"),
+                    (HubTab::Auto, "Auto"),
+                    (HubTab::Rank, "Rank"),
+                    (HubTab::Settings, "Settings"),
+                ] {
+                    if nav_item(ui, label, self.hub_tab == tab).clicked() {
+                        self.hub_tab = tab;
+                    }
+                    ui.add_space(2.0);
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if self.game.save.auto_enabled {
+                        theme::glass_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let live = &self.game.auto_live;
+                            ui.label(
+                                RichText::new("Auto live")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(ACCENT),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.1}% · miss {:.1}%",
+                                    live.accuracy(),
+                                    live.miss_rate()
+                                ))
+                                .small()
+                                .color(TEXT),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1} PP/s", live.pps()))
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.add_space(8.0);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Rank {} · ×{:.2}",
+                            self.game.save.prestige_rank.as_str(),
+                            self.game.collection_mult()
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_WELL)
+                    .inner_margin(egui::Margin::symmetric(20, 18)),
+            )
+            .show(ctx, |ui| match self.hub_tab {
+                HubTab::Songs => self.draw_songs_tab(ui, ctx),
+                HubTab::Upgrades => self.draw_upgrades_tab(ui),
+                HubTab::Auto => self.draw_auto_tab(ui),
+                HubTab::Rank => self.draw_rank_tab(ui, now),
+                HubTab::Settings => self.draw_settings_tab(ui),
+            });
+    }
+
+    pub(crate) fn draw_songs_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                page_title(ui, "Song Select");
+                page_subtitle(ui, "Import, browse, or download maps — then play.");
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ghost_button(ui, "Play Endless").clicked() {
+                    self.start_endless(ctx.input(|i| i.time) * 1000.0);
+                }
+                if ghost_button(ui, "Refresh").clicked() {
+                    self.library.rescan();
+                    self.status = self.library.status.clone();
+                }
+                if ghost_button(ui, "Link Songs").clicked() {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        match self.library.set_songs_folder(&folder) {
+                            Ok(()) => self.status = self.library.status.clone(),
+                            Err(e) => self.status = format!("Songs link failed: {e}"),
+                        }
+                    }
+                }
+                if primary_button(ui, "Import .osz").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("osu beatmap", &["osz"])
+                        .pick_file()
+                    {
+                        match self.library.import_osz_file(&path) {
+                            Ok(n) => self.status = format!("Imported {n} difficulties"),
+                            Err(e) => self.status = format!("Import failed: {e}"),
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Filter").color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library.filter)
+                    .desired_width(280.0)
+                    .hint_text("artist, title, mapper, stars…"),
+            );
+            ui.add_space(12.0);
+            let relax_on = self.game.relax_enabled;
+            if pill_toggle(ui, "Relax", relax_on).clicked() {
+                let first = !self.game.save.seen_hints.relax;
+                self.game.toggle_relax();
+                if first && self.game.relax_enabled {
+                    self.show_relax_hint = true;
+                }
+            }
+        });
+
+        let status = if self.status.is_empty() {
+            self.library.status.clone()
+        } else {
+            self.status.clone()
+        };
+        ui.label(RichText::new(status).small().color(MUTED));
+        ui.add_space(8.0);
+
+        let avail = ui.available_height();
+        ui.horizontal(|ui| {
+            ui.set_min_height(avail);
+
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() * 0.58);
+                section_title(ui, "Library");
+
+                let q = self.library.filter.trim().to_lowercase();
+                let indices: Vec<usize> = self
+                    .library
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let hay = format!(
+                            "{} {} {} {} {}",
+                            e.map.display_artist(),
+                            e.map.display_title(),
+                            e.map.creator,
+                            e.map.version,
+                            e.map.star_rating
+                        )
+                        .to_lowercase();
+                        hay.contains(&q)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                let arrow_up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                let arrow_down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !indices.is_empty() {
+                    let cur_pos = self
+                        .selected_local
+                        .and_then(|sel| indices.iter().position(|&i| i == sel));
+                    if arrow_down {
+                        let next = cur_pos.map(|p| (p + 1).min(indices.len() - 1)).unwrap_or(0);
+                        self.selected_local = Some(indices[next]);
+                    } else if arrow_up {
+                        let next = cur_pos.map(|p| p.saturating_sub(1)).unwrap_or(0);
+                        self.selected_local = Some(indices[next]);
+                    } else if enter {
+                        if let Some(pos) = cur_pos {
+                            let entry = &self.library.entries[indices[pos]];
+                            let key = entry.map.key();
+                            let gate = self.game.map_gate_info(&key, entry.map.star_rating);
+                            if gate.unlocked {
+                                self.play_map(ctx, entry.map.clone());
+                            }
+                        }
+                    }
+                }
+
+                const ROW_HEIGHT: f32 = 72.0;
+                if indices.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No maps yet — import a .osz, link your Songs folder, or download from the mirror.",
+                        )
+                        .color(MUTED),
+                    );
+                } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("library_scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, ROW_HEIGHT, indices.len(), |ui, row_range| {
+                        for row in row_range {
+                            let idx = indices[row];
+                            // Clone only visible rows (virtualized); avoids borrowing library across UI mut.
+                            let map = self.library.entries[idx].map.clone();
+                            let selected = self.selected_local == Some(idx);
+                            let key = map.key();
+                            let gate = self.game.map_gate_info(&key, map.star_rating);
+                            let len = format_length(map.length_ms);
+
+                            let frame = if selected {
+                                theme::glass_frame_selected()
+                            } else {
+                                theme::glass_frame()
+                            };
+
+                            let response = frame.show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} — {}",
+                                                    map.display_artist(),
+                                                    map.display_title()
+                                                ))
+                                                .size(theme::FONT_BODY)
+                                                .strong()
+                                                .color(if selected { TEXT } else { TEXT_DIM }),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "[{}]  ·  mapped by {}  ·  {:.2}★  ·  {}",
+                                                    map.version,
+                                                    map.creator,
+                                                    map.star_rating,
+                                                    len
+                                                ))
+                                                .small()
+                                                .color(MUTED),
+                                            );
+                                            if !gate.unlocked {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Locked — need rank {} or unlock for {} PP",
+                                                        gate.required_rank.as_str(),
+                                                        format_num(gate.unlock_cost)
+                                                    ))
+                                                    .small()
+                                                    .color(Color32::from_rgb(251, 146, 60)),
+                                                );
+                                            }
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if gate.unlocked {
+                                                    if primary_button(ui, "Play").clicked() {
+                                                        self.play_map(ctx, map.clone());
+                                                    }
+                                                } else {
+                                                    let can = self.game.save.pp >= gate.unlock_cost;
+                                                    ui.add_enabled_ui(can, |ui| {
+                                                        if ghost_button(
+                                                            ui,
+                                                            format!(
+                                                                "Unlock {} PP",
+                                                                format_num(gate.unlock_cost)
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            if self.game.try_unlock_map(
+                                                                &key,
+                                                                map.star_rating,
+                                                            ) {
+                                                                self.status = format!(
+                                                                    "Unlocked {}",
+                                                                    map.display_title()
+                                                                );
+                                                            } else {
+                                                                self.status =
+                                                                    "Not enough PP to unlock"
+                                                                        .into();
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    });
+                                })
+                                .response;
+
+                            if response.clicked() {
+                                self.selected_local = Some(idx);
+                            }
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(12.0);
+
+            ui.vertical(|ui| {
+                section_title(ui, "Online mirror");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mirror_query)
+                            .desired_width(180.0)
+                            .hint_text("search query"),
+                    );
+                    if ghost_button(ui, "Search").clicked() {
+                        match search_mirror(&self.mirror_cfg, &self.mirror_query, 20) {
+                            Ok(hits) => {
+                                self.status = format!("Mirror returned {} sets", hits.len());
+                                self.mirror_hits = hits;
+                                self.selected_mirror = None;
+                            }
+                            Err(e) => {
+                                self.status = format!("Mirror search error: {e}");
+                                self.mirror_hits.clear();
+                            }
+                        }
+                    }
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("mirror_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, hit) in self.mirror_hits.clone().into_iter().enumerate() {
+                            let selected = self.selected_mirror == Some(i);
+                            let diff_summary = hit
+                                .difficulties
+                                .iter()
+                                .map(|d| format!("{} ({:.1}★)", d.version, d.stars))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let stroke = if selected {
+                                Stroke::new(1.5_f32, ACCENT)
+                            } else {
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 40),
+                                )
+                            };
+                            theme::glass_frame().stroke(stroke).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} — {}", hit.artist, hit.title))
+                                        .strong()
+                                        .color(TEXT),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "mapped by {}  ·  set {}",
+                                        hit.creator, hit.set_id
+                                    ))
+                                    .small()
+                                    .color(MUTED),
+                                );
+                                ui.label(RichText::new(&diff_summary).small().color(MUTED));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ghost_button(ui, "Select").clicked() {
+                                        self.selected_mirror = Some(i);
+                                    }
+                                    if primary_button(ui, "Download set").clicked() {
+                                        let cache = self.library.mirror_cache_dir();
+                                        match download_set_to_cache(
+                                            &self.mirror_cfg,
+                                            hit.set_id,
+                                            &cache,
+                                        ) {
+                                            Ok(maps) => {
+                                                self.library.rescan();
+                                                self.status = format!(
+                                                    "Cached set {} ({} diffs)",
+                                                    hit.set_id,
+                                                    maps.len()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.status = format!("Download failed: {e}");
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+        });
+    }
+
+    pub(crate) fn draw_upgrades_tab(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Upgrades");
+        page_subtitle(ui, "Spend PP to grow endless and map performance.");
+        ui.add_space(theme::SPACE_MD);
+
+        egui::ScrollArea::vertical()
+            .id_salt("upgrades_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in self.game.upgrade_rows() {
+                    theme::glass_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(row.name)
+                                    .strong()
+                                    .size(theme::FONT_METRIC)
+                                    .color(TEXT),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                metric_chip(ui, "Lv", format!("{}", row.level), true);
+                            });
+                        });
+                        ui.label(
+                            RichText::new(row.description)
+                                .size(theme::FONT_CAPTION)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(upgrade_effect_blurb(row.id, row.level))
+                                .size(theme::FONT_CAPTION)
+                                .color(ACCENT),
+                        );
+                        ui.add_space(theme::SPACE_SM);
+                        if row.maxed {
+                            ui.label(RichText::new("MAX").strong().color(MUTED));
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Cost {} PP", format_num(row.cost)))
+                                    .size(theme::FONT_BODY)
+                                    .color(GOLD),
+                            );
+                            let action = upgrade_buy_row(
+                                ui,
+                                row.affordable && !row.maxed,
+                                row.affordable && !row.maxed,
+                                row.affordable && !row.maxed,
+                            );
+                            self.apply_buy_action(row.id, action, false);
+                        }
+                    });
+                    ui.add_space(theme::SPACE_SM);
+                }
+
+                ui.separator();
+                section_title(ui, "Collection");
+                ui.label(
+                    RichText::new(format!(
+                        "Multiplier ×{:.2} · {} clears tracked",
+                        self.game.collection_mult(),
+                        self.game.save.map_records.len()
+                    ))
+                    .color(TEXT),
+                );
+                ui.label(
+                    RichText::new("Clears and grades persist across prestige.")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
+
+                let mut records: Vec<_> = self.game.save.map_records.iter().collect();
+                records.sort_by(|a, b| a.0.cmp(b.0));
+                if records.is_empty() {
+                    ui.label(
+                        RichText::new("No clears yet — finish a map to grow your collection.")
+                            .color(MUTED),
+                    );
+                }
+                for (key, rec) in records.into_iter().take(12) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}  ·  {:.1}%  ·  {}x  ·  {} PP",
+                            key,
+                            rec.best_grade.as_str(),
+                            rec.best_acc,
+                            rec.best_combo,
+                            format_num(rec.total_pp_from_map)
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                }
+                if self.game.save.map_records.len() > 12 {
+                    ui.label(
+                        RichText::new(format!(
+                            "…and {} more",
+                            self.game.save.map_records.len() - 12
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                }
+            });
+    }
+
+    pub(crate) fn draw_auto_tab(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Auto");
+        page_subtitle(ui, "Idle farming — weaker than a good human clear.");
+        ui.add_space(6.0);
+
+        if !self.auto_unlocked() {
+            theme::glass_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Auto is locked")
+                        .strong()
+                        .size(16.0)
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Unlock by reaching Rank B, enabling Auto once, or buying any Auto upgrade.",
+                    )
+                    .color(MUTED),
+                );
+            });
+            return;
+        }
+
+        if self.show_auto_hint || !self.game.save.seen_hints.auto {
+            theme::glass_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Auto plays maps for you (weaker than a good human). Upgrade accuracy, reliability, aim, star cap, and playlist slots.",
+                    )
+                    .small()
+                    .color(TEXT),
+                );
+                if ghost_button(ui, "Dismiss tip").clicked() {
+                    self.show_auto_hint = false;
+                    if !self.game.save.seen_hints.auto {
+                        self.game.save.seen_hints.auto = true;
+                        self.game.persist();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        let mut auto_on = self.game.save.auto_enabled;
+        if pill_toggle(ui, if auto_on { "Auto: ON" } else { "Auto: OFF" }, auto_on)
+            .clicked()
+        {
+            auto_on = !auto_on;
+            self.game.set_auto_enabled(auto_on);
+            if auto_on {
+                self.show_auto_hint = false;
+            }
+        }
+
+        ui.add_space(8.0);
+        let live = &self.game.auto_live;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            metric_chip(ui, "Acc", format!("{:.1}%", live.accuracy()), true);
+            metric_chip(ui, "Miss", format!("{:.1}%", live.miss_rate()), false);
+            metric_chip(ui, "PP/s", format!("{:.1}", live.pps()), true);
+            metric_chip(ui, "Cap", format!("{:.2}★", self.game.auto_cap()), false);
+            metric_chip(
+                ui,
+                "Slots",
+                format!("{}", self.game.playlist_slots()),
+                false,
+            );
+        });
+        ui.label(
+            RichText::new(format!(
+                "Playlist: {} / {} maps queued",
+                self.game.save.auto_playlist.len(),
+                self.game.playlist_slots()
+            ))
+            .small()
+            .color(MUTED),
+        );
+
+        ui.add_space(10.0);
+        section_title(ui, "Auto upgrades");
+        egui::ScrollArea::vertical()
+            .id_salt("auto_upgrades_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in self.game.auto_upgrade_rows() {
+                    theme::glass_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(row.name)
+                                    .strong()
+                                    .size(theme::FONT_METRIC)
+                                    .color(TEXT),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                metric_chip(ui, "Lv", format!("{}", row.level), true);
+                            });
+                        });
+                        ui.label(
+                            RichText::new(row.description)
+                                .size(theme::FONT_CAPTION)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(upgrade_effect_blurb(row.id, row.level))
+                                .size(theme::FONT_CAPTION)
+                                .color(ACCENT),
+                        );
+                        ui.add_space(theme::SPACE_SM);
+                        if row.maxed {
+                            ui.label(RichText::new("MAX").strong().color(MUTED));
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Cost {} PP", format_num(row.cost)))
+                                    .size(theme::FONT_BODY)
+                                    .color(GOLD),
+                            );
+                            let action = upgrade_buy_row(
+                                ui,
+                                row.affordable && !row.maxed,
+                                row.affordable && !row.maxed,
+                                row.affordable && !row.maxed,
+                            );
+                            self.apply_buy_action(row.id, action, true);
+                        }
+                    });
+                    ui.add_space(theme::SPACE_SM);
+                }
+            });
+    }
+
+    pub(crate) fn draw_rank_tab(&mut self, ui: &mut egui::Ui, now: f64) {
+        page_title(ui, "Rank");
+        page_subtitle(ui, "Prestige for a permanent PP multiplier.");
+        ui.label(
+            RichText::new("Prestige resets active upgrades but keeps collection and Auto progress.")
+                .small()
+                .color(MUTED),
+        );
+        ui.add_space(12.0);
+
+        let info = self.game.prestige_info();
+        theme::glass_frame().show(ui, |ui| {
+            ui.set_min_width(360.0);
+            ui.label(
+                RichText::new(format!("Current rank {}", info.rank.as_str()))
+                    .strong()
+                    .size(22.0)
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(format!("Prestige multiplier ×{:.2}", info.mult)).color(ACCENT),
+            );
+            ui.label(
+                RichText::new(format!("Lifetime PP {}", format_num(info.total_pp)))
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(10.0);
+            if let Some(next) = info.next {
+                ui.label(format!(
+                    "Next {} (×{:.2}) — need {} lifetime PP",
+                    next.as_str(),
+                    info.next_mult.unwrap_or(1.0),
+                    format_num(info.cost)
+                ));
+                ui.add_space(8.0);
+                ui.add_enabled_ui(info.ready, |ui| {
+                    if primary_button(ui, "Rank Up (prestige)").clicked() {
+                        self.game.try_prestige();
+                        self.music.stop();
+                        self.bg_texture = None;
+                        self.retry_map = None;
+                        self.game.start_sequencer(now);
+                        self.paused = false;
+                        self.screen = Screen::Playing;
+                    }
+                });
+                if !info.ready {
+                    ui.label(
+                        RichText::new("Keep earning lifetime PP to unlock the next rank.")
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+            } else {
+                ui.label(RichText::new("Max rank reached.").color(ACCENT));
+            }
+        });
+    }
+
+    pub(crate) fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Settings");
+        page_subtitle(ui, "Audio, motion, and local preferences.");
+        ui.add_space(8.0);
+
+        theme::glass_frame().show(ui, |ui| {
+            ui.set_min_width(360.0);
+            let mut vol = self.game.save.settings.master_volume;
+            if ui
+                .add(egui::Slider::new(&mut vol, 0.0..=1.0).text("Hitsound volume"))
+                .changed()
+            {
+                self.game.save.settings.master_volume = vol;
+                self.audio.set_volume(vol);
+                self.game.persist();
+            }
+            let mut music_vol = self.game.save.settings.music_volume;
+            if ui
+                .add(egui::Slider::new(&mut music_vol, 0.0..=1.0).text("Music volume"))
+                .changed()
+            {
+                self.game.save.settings.music_volume = music_vol;
+                self.music.set_volume(music_vol);
+                self.game.persist();
+            }
+            let mut hs = self.game.save.settings.hitsounds;
+            if ui.checkbox(&mut hs, "Hitsounds").changed() {
+                self.game.save.settings.hitsounds = hs;
+                self.audio.enabled = hs;
+                self.game.persist();
+            }
+            let mut rm = self.game.save.settings.reduced_motion;
+            if ui.checkbox(&mut rm, "Reduced motion").changed() {
+                self.game.save.settings.reduced_motion = rm;
+                self.game.persist();
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Keys: Z / X (or click) to hit").color(MUTED));
+            ui.label(
+                RichText::new(format!(
+                    "CS radius: {:.2} osu!px  ·  scale {:.2}",
+                    if self.game.mode == PlayMode::Map {
+                        self.game.visual_radius_osu_current()
+                    } else {
+                        visual_radius_osu()
+                    },
+                    self.game.scale
+                ))
+                .small()
+                .color(MUTED),
+            );
+        });
+    }
+
+    pub(crate) fn apply_buy_action(&mut self, id: UpgradeId, action: BuyAction, auto: bool) {
+        let buy = |game: &mut Game, id: UpgradeId| -> bool {
+            if auto {
+                game.try_buy_auto(id)
+            } else {
+                game.try_buy(id)
+            }
+        };
+        match action {
+            BuyAction::None => {}
+            BuyAction::X1 => {
+                let _ = buy(&mut self.game, id);
+            }
+            BuyAction::X10 => {
+                for _ in 0..10 {
+                    if !buy(&mut self.game, id) {
+                        break;
+                    }
+                }
+            }
+            BuyAction::Max => {
+                for _ in 0..10_000 {
+                    if !buy(&mut self.game, id) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}

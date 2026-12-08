@@ -1,0 +1,335 @@
+use eframe::egui;
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+
+use crate::beatmap::parse::Beatmap;
+use crate::game::balance::{approach_rate, current_bpm, PLAYFIELD_H, PLAYFIELD_W};
+use crate::game::engine::PlayMode;
+use crate::map_clock::MapClock;
+use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED};
+use crate::ui::widgets::{danger_button, ghost_button};
+
+use super::util::{format_score_digits, load_background_texture};
+use super::{HubTab, OsuIdleApp, Screen};
+
+impl OsuIdleApp {
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            self.music.pause();
+        } else {
+            self.music.resume();
+            if self.game.mode == PlayMode::Map {
+                self.last_time = self
+                    .map_clock
+                    .as_ref()
+                    .map(|c| c.last_now_ms())
+                    .unwrap_or_else(|| self.music.position_ms());
+            }
+        }
+    }
+
+    pub(crate) fn draw_playing(&mut self, ctx: &egui::Context, now: f64) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_DEEP))
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                self.game.set_playfield_layout(full);
+                let pw = PLAYFIELD_W * self.game.scale;
+                let ph = PLAYFIELD_H * self.game.scale;
+                let play = Rect::from_min_size(
+                    Pos2::new(self.game.origin.0, self.game.origin.1),
+                    Vec2::new(pw, ph),
+                );
+
+                let (response, painter) = ui.allocate_painter(full.size(), Sense::click_and_drag());
+
+                if let Some(tex) = &self.bg_texture {
+                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    painter.image(
+                        tex.id(),
+                        full,
+                        uv,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                    );
+                    painter.rect_filled(
+                        full,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(8, 10, 18, 160),
+                    );
+                }
+
+                painter.rect_filled(
+                    play,
+                    14.0,
+                    Color32::from_rgba_unmultiplied(12, 16, 24, 230),
+                );
+                painter.rect_stroke(
+                    play,
+                    14.0,
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0x00, 0xD2, 0xD2, 55)),
+                    StrokeKind::Outside,
+                );
+                painter.rect_stroke(
+                    play,
+                    14.0,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                    StrokeKind::Inside,
+                );
+
+                if !self.paused {
+                    if let Some(pos) = response.hover_pos() {
+                        if play.contains(pos) {
+                            let (ox, oy) = self.game.to_osu(pos);
+                            self.game.cursor_x = ox;
+                            self.game.cursor_y = oy;
+                            self.game.cursor_in_field = true;
+                        } else {
+                            self.game.cursor_in_field = false;
+                        }
+                    }
+
+                    if !self.game.save.auto_enabled {
+                        if response.clicked() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                let (ox, oy) = self.game.to_osu(pos);
+                                self.game.cursor_x = ox;
+                                self.game.cursor_y = oy;
+                            }
+                            self.game.key_pressed = true;
+                            self.game.try_hit(now);
+                        }
+                        if response.drag_stopped() || ctx.input(|i| i.pointer.any_released()) {
+                            self.game.key_pressed = false;
+                        }
+
+                        let pressed_hit = ctx.input(|i| {
+                            i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::X)
+                        });
+                        let released_hit = ctx.input(|i| {
+                            i.key_released(egui::Key::Z) || i.key_released(egui::Key::X)
+                        });
+                        if pressed_hit {
+                            self.game.key_pressed = true;
+                            self.game.try_hit(now);
+                        }
+                        if released_hit {
+                            self.game.key_pressed = false;
+                        }
+                    }
+                }
+
+                self.draw_playfield(&painter, play, now);
+                self.draw_play_hud_overlay(&painter, play, now);
+            });
+
+        // Minimal interactive HUD strip (Pause / Exit).
+        egui::Area::new(egui::Id::new("play_hud_controls"))
+            .fixed_pos(Pos2::new(16.0, 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme::play_hud_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let pause_label = if self.paused { "Resume" } else { "Pause" };
+                        if ghost_button(ui, pause_label).clicked() {
+                            self.set_paused(!self.paused);
+                        }
+                        if danger_button(ui, "Exit").clicked() {
+                            self.return_to_hub(now);
+                        }
+                        if self.paused {
+                            ui.label(
+                                RichText::new("PAUSED")
+                                    .strong()
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    pub(crate) fn draw_play_hud_overlay(&self, painter: &egui::Painter, play: Rect, now: f64) {
+        let pad = 14.0 * self.game.scale.max(0.75);
+        let session_pp = if let Some(s) = &self.game.map_session {
+            s.map_pp
+        } else {
+            self.game.save.pp
+        };
+        let score = format_score_digits(session_pp);
+        let acc = format!("{:.2}%", self.game.accuracy());
+        let combo = if let Some(s) = &self.game.map_session {
+            s.map_combo
+        } else {
+            self.game.save.combo
+        };
+
+        let (progress_label, progress_frac) = if let Some(s) = &self.game.map_session {
+            let total = s.map.hit_objects.len().max(1);
+            let done = s
+                .object_index
+                .min(total)
+                .saturating_sub(self.game.circles.iter().filter(|c| !c.hit && !c.missed).count());
+            let done = done.min(total);
+            let frac = done as f32 / total as f32;
+            (format!("{done} / {total}"), frac)
+        } else {
+            (
+                format!(
+                    "Endless · Rank {} · {:.0} BPM",
+                    self.game.save.prestige_rank.as_str(),
+                    current_bpm(self.game.save.upgrades.tempo)
+                ),
+                0.0,
+            )
+        };
+
+        painter.text(
+            Pos2::new(play.max.x - pad, play.min.y + pad),
+            egui::Align2::RIGHT_TOP,
+            &score,
+            egui::FontId::monospace(28.0 * self.game.scale.max(0.8)),
+            Color32::from_rgb(245, 248, 255),
+        );
+        painter.text(
+            Pos2::new(
+                play.max.x - pad,
+                play.min.y + pad + 32.0 * self.game.scale.max(0.8),
+            ),
+            egui::Align2::RIGHT_TOP,
+            &acc,
+            egui::FontId::proportional(16.0 * self.game.scale.max(0.8)),
+            Color32::from_rgb(186, 198, 220),
+        );
+
+        if combo > 0 {
+            painter.text(
+                Pos2::new(play.min.x + pad, play.max.y - pad),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{combo}x"),
+                egui::FontId::proportional(36.0 * self.game.scale.max(0.8)),
+                Color32::from_rgb(255, 255, 255),
+            );
+        }
+
+        // Progress bar along bottom of playfield.
+        let bar_h = 6.0 * self.game.scale.max(0.75);
+        let bar = Rect::from_min_max(
+            Pos2::new(play.min.x + pad, play.max.y - pad * 0.45 - bar_h),
+            Pos2::new(play.max.x - pad, play.max.y - pad * 0.45),
+        );
+        painter.rect_filled(
+            bar,
+            3.0,
+            Color32::from_rgba_unmultiplied(148, 163, 184, 40),
+        );
+        if self.game.map_session.is_some() {
+            let filled = Rect::from_min_size(
+                bar.min,
+                Vec2::new(bar.width() * progress_frac.clamp(0.0, 1.0), bar.height()),
+            );
+            painter.rect_filled(filled, 3.0, ACCENT);
+        }
+        painter.text(
+            Pos2::new(play.max.x - pad, play.max.y - pad - 18.0 * self.game.scale.max(0.8)),
+            egui::Align2::RIGHT_BOTTOM,
+            &progress_label,
+            egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+            MUTED,
+        );
+
+        if let Some(session) = &self.game.map_session {
+            let _ = now;
+            painter.text(
+                Pos2::new(play.min.x + pad, play.min.y + pad),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "{} [{}]  ·  {:.2}★",
+                    session.map.display_title(),
+                    session.map.version,
+                    session.map.star_rating
+                ),
+                egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+                MUTED,
+            );
+        } else {
+            painter.text(
+                Pos2::new(play.min.x + pad, play.min.y + pad),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "Endless  ·  AR {:.2}",
+                    approach_rate(self.game.save.upgrades.approach_rate)
+                ),
+                egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+                MUTED,
+            );
+        }
+    }
+
+    pub(crate) fn play_map(&mut self, ctx: &egui::Context, map: Beatmap) {
+        self.bg_texture = None;
+        if let Some(path) = map.background_path() {
+            self.bg_texture = load_background_texture(ctx, &path);
+        }
+        // Stop any previous track; audio starts after AudioLeadIn via map_clock.
+        self.music.stop();
+        self.music
+            .set_volume(self.game.save.settings.music_volume);
+
+        let wall_now = ctx.input(|i| i.time) * 1000.0;
+        let lead_in = map.audio_lead_in_ms.max(0.0);
+        self.map_clock = Some(MapClock::start(wall_now, lead_in));
+        self.retry_map = Some(map.clone());
+        self.game.start_map(map);
+        // Timeline starts at -lead_in (0 when lead_in is 0).
+        self.last_time = -lead_in;
+        self.paused = false;
+        self.screen = Screen::Playing;
+
+        // Lead-in 0 → start audio immediately on this frame path.
+        if lead_in <= 0.0 {
+            if let Some(map) = self.retry_map.as_ref() {
+                match self.music.play_file(&map.audio_path()) {
+                    Ok(()) => {
+                        if let Some(c) = self.map_clock.as_mut() {
+                            c.mark_audio_started();
+                        }
+                        self.last_time = 0.0;
+                    }
+                    Err(e) => {
+                        self.status = format!("Audio: {e}");
+                        if let Some(c) = self.map_clock.as_mut() {
+                            c.mark_audio_started();
+                        }
+                        self.last_time = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start_endless(&mut self, now: f64) {
+        self.music.stop();
+        self.map_clock = None;
+        self.bg_texture = None;
+        self.retry_map = None;
+        self.game.stop_map_to_endless(now);
+        self.last_time = now;
+        self.paused = false;
+        self.screen = Screen::Playing;
+    }
+
+    pub(crate) fn return_to_hub(&mut self, now: f64) {
+        self.music.stop();
+        self.map_clock = None;
+        self.bg_texture = None;
+        self.game.stop_map_to_endless(now);
+        self.paused = false;
+        self.screen = Screen::Hub;
+        self.hub_tab = HubTab::Songs;
+        self.status = self.library.status.clone();
+    }
+}
