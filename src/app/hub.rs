@@ -6,12 +6,13 @@ use crate::beatmap::mirror::{spawn_download, spawn_search, MirrorJobKind};
 use crate::game::balance::visual_radius_osu;
 use crate::game::engine::{format_num, Game, PlayMode};
 use crate::game::types::UpgradeId;
-use crate::ui::theme::{self, ACCENT, BG_WELL, GOLD, MUTED, TEXT, TEXT_DIM};
+use crate::ui::theme::{self, ACCENT, BG_WELL, DANGER, GOLD, MUTED, TEXT, TEXT_DIM};
 use crate::ui::widgets::{
     ghost_button, metric_chip, nav_item, page_subtitle, page_title, pill_toggle, primary_button,
     section_title, upgrade_buy_row, BuyAction,
 };
 
+use super::keybinds::{self, BindAction};
 use super::util::{format_length, upgrade_effect_blurb};
 use super::{HubTab, OsuIdleApp, Screen};
 
@@ -67,6 +68,9 @@ impl OsuIdleApp {
                     (HubTab::Settings, "Settings"),
                 ] {
                     if nav_item(ui, label, self.hub_tab == tab).clicked() {
+                        if self.hub_tab == HubTab::Settings && tab != HubTab::Settings {
+                            self.rebind_capture = None;
+                        }
                         self.hub_tab = tab;
                     }
                     ui.add_space(2.0);
@@ -824,6 +828,8 @@ impl OsuIdleApp {
     }
 
     pub(crate) fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        self.poll_rebind_capture(ui.ctx());
+
         page_title(ui, "Settings");
         page_subtitle(ui, "Audio, motion, offset, and local preferences.");
         ui.add_space(8.0);
@@ -880,6 +886,8 @@ impl OsuIdleApp {
                     .color(MUTED),
             );
 
+            let hit_a = keybinds::key_display(self.hit_key_primary());
+            let hit_b = keybinds::key_display(self.hit_key_secondary());
             ui.horizontal(|ui| {
                 if self.offset_cal.active {
                     if ghost_button(ui, "Stop calibration").clicked() {
@@ -888,12 +896,13 @@ impl OsuIdleApp {
                     }
                     ui.label(
                         RichText::new(format!(
-                            "Tap Z/X with the ticks… ({}/8)",
+                            "Tap {hit_a}/{hit_b} with the ticks… ({}/8)",
                             self.offset_cal.samples.len()
                         ))
                         .color(ACCENT),
                     );
                 } else if primary_button(ui, "Calibrate offset").clicked() {
+                    self.rebind_capture = None;
                     self.offset_cal = super::OffsetCalibrator {
                         active: true,
                         next_tick: std::time::Instant::now(),
@@ -901,12 +910,44 @@ impl OsuIdleApp {
                         samples: Vec::new(),
                         last_tick_at: std::time::Instant::now(),
                     };
-                    self.status = "Metronome on — tap Z/X on each tick.".into();
+                    self.status =
+                        format!("Metronome on — tap {hit_a}/{hit_b} on each tick.");
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("Keybinds").strong());
+            ui.label(
+                RichText::new("Click a bind, then press a key. Escape cancels. Conflicts swap.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+
+            for action in BindAction::ALL {
+                self.draw_rebind_row(ui, *action);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ghost_button(ui, "Reset keys to default").clicked() {
+                    keybinds::reset_keybinds(&mut self.game.save.settings);
+                    self.rebind_capture = None;
+                    self.game.persist();
+                    self.status = "Keybinds reset to Z / X / Escape.".into();
+                }
+                if self.rebind_capture.is_some() {
+                    ui.label(RichText::new("Listening for key…").color(ACCENT));
                 }
             });
 
             ui.add_space(8.0);
-            ui.label(RichText::new("Keys: Z / X (or click) to hit — one hit per keydown").color(MUTED));
+            ui.label(
+                RichText::new(format!(
+                    "Hit with {hit_a} / {hit_b} (or click) — one hit per keydown"
+                ))
+                .color(MUTED),
+            );
             if let Some(skin) = &self.skin {
                 ui.label(
                     RichText::new(format!("Skin: {}", skin.config.name))
@@ -928,6 +969,96 @@ impl OsuIdleApp {
                 .color(MUTED),
             );
         });
+    }
+
+    fn draw_rebind_row(&mut self, ui: &mut egui::Ui, action: BindAction) {
+        let capturing = self.rebind_capture == Some(action);
+        let key = keybinds::resolve_key(&self.game.save.settings, action);
+        let key_label = if capturing {
+            "Press a key…".to_string()
+        } else {
+            keybinds::key_display(key)
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(action.label()).color(TEXT_DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = if capturing {
+                    primary_button(ui, key_label)
+                } else {
+                    ghost_button(ui, key_label)
+                };
+                if btn.clicked() {
+                    if capturing {
+                        self.rebind_capture = None;
+                        self.status.clear();
+                    } else {
+                        self.offset_cal.active = false;
+                        self.rebind_capture = Some(action);
+                        self.status = format!(
+                            "Rebinding {} — press a key (Escape to cancel).",
+                            action.label()
+                        );
+                    }
+                }
+            });
+        });
+
+        if capturing {
+            ui.label(
+                RichText::new("Waiting for key press…")
+                    .small()
+                    .color(DANGER),
+            );
+        }
+    }
+
+    /// Capture the next key while a Settings rebind row is armed.
+    fn poll_rebind_capture(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.rebind_capture else {
+            return;
+        };
+
+        // Escape always cancels capture (even when rebinding Pause).
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.rebind_capture = None;
+            self.status = "Rebind cancelled.".into();
+            return;
+        }
+
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+        });
+
+        let Some(key) = pressed else {
+            return;
+        };
+        if key == egui::Key::Escape {
+            return;
+        }
+
+        let swapped = keybinds::assign_key(&mut self.game.save.settings, action, key);
+        self.rebind_capture = None;
+        self.game.persist();
+
+        let label = keybinds::key_display(key);
+        self.status = if let Some(other) = swapped {
+            format!(
+                "{} → {label} (swapped with {}).",
+                action.label(),
+                other.label()
+            )
+        } else {
+            format!("{} → {label}.", action.label())
+        };
     }
 
     pub(crate) fn apply_buy_action(&mut self, id: UpgradeId, action: BuyAction, auto: bool) {

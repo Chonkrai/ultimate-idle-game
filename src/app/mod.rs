@@ -1,4 +1,5 @@
 mod hub;
+mod keybinds;
 mod play;
 mod playfield;
 mod results;
@@ -22,6 +23,8 @@ use crate::music::MusicPlayer;
 use crate::skin::{load_skin, SkinTextures};
 use crate::ui::theme::{self, MUTED};
 use crate::ui::widgets::primary_button;
+
+use keybinds::BindAction;
 
 #[derive(Clone, Debug)]
 enum Screen {
@@ -90,6 +93,8 @@ pub struct OsuIdleApp {
     key_z_down: bool,
     key_x_down: bool,
     offset_cal: OffsetCalibrator,
+    /// Settings: which bind is waiting for a key press (`None` = idle).
+    rebind_capture: Option<BindAction>,
     /// High-res anchor: Instant ↔ egui wall_ms.
     wall_anchor_instant: Instant,
     wall_anchor_ms: f64,
@@ -102,7 +107,8 @@ pub struct OsuIdleApp {
 
 impl Default for OsuIdleApp {
     fn default() -> Self {
-        let game = Game::new();
+        let mut game = Game::new();
+        keybinds::sanitize_settings(&mut game.save.settings);
         let mut audio = AudioEngine::new();
         audio.set_volume(game.save.settings.master_volume);
         audio.enabled = game.save.settings.hitsounds;
@@ -138,6 +144,7 @@ impl Default for OsuIdleApp {
             key_z_down: false,
             key_x_down: false,
             offset_cal: OffsetCalibrator::default(),
+            rebind_capture: None,
             wall_anchor_instant: Instant::now(),
             wall_anchor_ms: 0.0,
             mirror_job: None,
@@ -181,14 +188,28 @@ impl OsuIdleApp {
         }
     }
 
+    pub(crate) fn hit_key_primary(&self) -> egui::Key {
+        keybinds::resolve_key(&self.game.save.settings, BindAction::HitPrimary)
+    }
+
+    pub(crate) fn hit_key_secondary(&self) -> egui::Key {
+        keybinds::resolve_key(&self.game.save.settings, BindAction::HitSecondary)
+    }
+
+    pub(crate) fn pause_key(&self) -> egui::Key {
+        keybinds::resolve_key(&self.game.save.settings, BindAction::Pause)
+    }
+
     /// Immediate keydown / click hits using high-res Instant → map clock.
     fn poll_hit_input(&mut self, ctx: &egui::Context, wall_now: f64) {
         if self.paused || self.game.save.auto_enabled {
             return;
         }
 
-        let z_down = ctx.input(|i| i.key_down(egui::Key::Z));
-        let x_down = ctx.input(|i| i.key_down(egui::Key::X));
+        let hit_a = self.hit_key_primary();
+        let hit_b = self.hit_key_secondary();
+        let z_down = ctx.input(|i| i.key_down(hit_a));
+        let x_down = ctx.input(|i| i.key_down(hit_b));
         let z_edge = z_down && !self.key_z_down;
         let x_edge = x_down && !self.key_x_down;
         self.key_z_down = z_down;
@@ -364,10 +385,10 @@ impl OsuIdleApp {
                 now + std::time::Duration::from_millis(self.offset_cal.interval_ms);
         }
 
+        let hit_a = self.hit_key_primary();
+        let hit_b = self.hit_key_secondary();
         let tapped = ctx.input(|i| {
-            i.key_pressed(egui::Key::Z)
-                || i.key_pressed(egui::Key::X)
-                || i.pointer.primary_pressed()
+            i.key_pressed(hit_a) || i.key_pressed(hit_b) || i.pointer.primary_pressed()
         });
         if tapped {
             let err = now
@@ -456,9 +477,9 @@ impl eframe::App for OsuIdleApp {
         }
 
         if matches!(self.screen, Screen::Playing) {
-            // Esc pauses during play; Esc again resumes (pause menu also offers Quit to Hub).
-            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            if escape {
+            // Rebindable pause key; toggles again to resume (pause menu also offers Quit to Hub).
+            let pause = self.pause_key();
+            if ctx.input(|i| i.key_pressed(pause)) {
                 self.set_paused(!self.paused, wall_now);
             }
 
@@ -492,6 +513,9 @@ impl eframe::App for OsuIdleApp {
             self.paused = false;
             self.key_z_down = false;
             self.key_x_down = false;
+            if !matches!(self.screen, Screen::Hub) || self.hub_tab != HubTab::Settings {
+                self.rebind_capture = None;
+            }
             self.tick_offset_calibrator(ctx);
         }
 
