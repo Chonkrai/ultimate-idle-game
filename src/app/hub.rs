@@ -16,6 +16,52 @@ use super::keybinds::{self, BindAction};
 use super::util::{format_length, upgrade_effect_blurb};
 use super::{HubTab, OsuIdleApp, Screen};
 
+/// UV rect for cover/crop fit (preserve aspect, center crop) — lazer song-panel style.
+fn cover_uv(tex_size: Vec2, dest: Rect) -> Rect {
+    let tw = tex_size.x.max(1.0);
+    let th = tex_size.y.max(1.0);
+    let tex_aspect = tw / th;
+    let dest_aspect = dest.width() / dest.height().max(1.0);
+    if tex_aspect > dest_aspect {
+        // Wider than panel — crop left/right.
+        let visible_w = (dest_aspect / tex_aspect).clamp(0.01, 1.0);
+        let u0 = (1.0 - visible_w) * 0.5;
+        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + visible_w, 1.0))
+    } else {
+        // Taller than panel — crop top/bottom.
+        let visible_h = (tex_aspect / dest_aspect).clamp(0.01, 1.0);
+        let v0 = (1.0 - visible_h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + visible_h))
+    }
+}
+
+#[cfg(test)]
+mod cover_uv_tests {
+    use super::cover_uv;
+    use egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn landscape_into_square_crops_sides() {
+        let uv = cover_uv(
+            Vec2::new(1920.0, 1080.0),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 200.0)),
+        );
+        assert!(uv.min.x > 0.05 && uv.max.x < 0.95, "should crop sides");
+        assert!((uv.min.y - 0.0).abs() < 1e-4 && (uv.max.y - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn landscape_into_wide_strip_crops_top_bottom() {
+        // Song rows are short+wide → cover by filling width and cropping height.
+        let uv = cover_uv(
+            Vec2::new(1920.0, 1080.0),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 66.0)),
+        );
+        assert!((uv.min.x - 0.0).abs() < 1e-4 && (uv.max.x - 1.0).abs() < 1e-4);
+        assert!(uv.min.y > 0.05 && uv.max.y < 0.95, "should crop top/bottom");
+    }
+}
+
 impl OsuIdleApp {
     pub(crate) fn auto_unlocked(&self) -> bool {
         let a = &self.game.save.auto_upgrades;
@@ -340,13 +386,9 @@ impl OsuIdleApp {
                             let painter = ui.painter_at(row_rect);
                             let radius = 12.0;
                             if let Some(tex) = thumb.as_ref() {
-                                // Lazer-style: map BG fills the panel, then darken for text.
-                                painter.image(
-                                    tex.id(),
-                                    row_rect,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
+                                // Lazer-style cover: center-crop preserve aspect (never stretch).
+                                let uv = cover_uv(tex.size_vec2(), row_rect);
+                                painter.image(tex.id(), row_rect, uv, Color32::WHITE);
                                 painter.rect_filled(
                                     row_rect,
                                     radius,

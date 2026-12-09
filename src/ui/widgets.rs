@@ -5,9 +5,9 @@ use egui::{
 };
 
 use super::theme::{
-    self, ACCENT, ACCENT_GLOW, ACCENT_HOVER, ACCENT_RING, DANGER, DANGER_HOVER, FONT_CAPTION,
-    FONT_DISPLAY, FONT_METRIC, FONT_TITLE, GOLD, MIN_BUTTON_HEIGHT, MUTED, MUTED_DIM, PILL_RADIUS,
-    TEXT, TEXT_DIM,
+    self, ACCENT, ACCENT_HOVER, ACCENT_RING, DANGER, DANGER_HOVER, FONT_CAPTION, FONT_DISPLAY,
+    FONT_METRIC, FONT_TITLE, GOLD, MIN_BUTTON_HEIGHT, MUTED, MUTED_DIM, PILL_RADIUS, TEXT,
+    TEXT_DIM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,22 +51,14 @@ fn pill_button(
             .min_size(Vec2::new(88.0, MIN_BUTTON_HEIGHT)),
     );
 
+    // Tight edge only — no soft outer bloom (that read as a big cyan cursor halo).
     if glow && ui.is_enabled() && ui.is_rect_visible(response.rect) {
-        let expand = if response.hovered() { 5.0 } else { 3.5 };
-        let glow_rect = response.rect.expand(expand);
+        let expand = if response.hovered() { 2.0 } else { 1.25 };
         ui.painter().rect(
-            glow_rect,
+            response.rect.expand(expand),
             CornerRadius::same(255),
             Color32::TRANSPARENT,
-            Stroke::new(2.0_f32, ACCENT_RING),
-            egui::StrokeKind::Outside,
-        );
-        // Soft outer bloom
-        ui.painter().rect(
-            glow_rect.expand(3.0),
-            CornerRadius::same(255),
-            Color32::TRANSPARENT,
-            Stroke::new(4.0_f32, ACCENT_GLOW),
+            Stroke::new(1.25_f32, ACCENT_RING),
             egui::StrokeKind::Outside,
         );
     }
@@ -74,7 +66,7 @@ fn pill_button(
     response
 }
 
-/// Teal primary CTA with soft glow ring.
+/// Teal primary CTA with a tight accent edge (no soft bloom).
 pub fn primary_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     let id = ui.next_auto_id();
     let enabled = ui.is_enabled();
