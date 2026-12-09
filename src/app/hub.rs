@@ -1,16 +1,18 @@
 use eframe::egui;
 use egui::{Color32, RichText, Stroke, Vec2};
 
-use crate::beatmap::mirror::{download_set_to_cache, search_mirror};
+use crate::beatmap::library::LibrarySort;
+use crate::beatmap::mirror::{spawn_download, spawn_search, MirrorJobKind};
 use crate::game::balance::visual_radius_osu;
 use crate::game::engine::{format_num, Game, PlayMode};
 use crate::game::types::UpgradeId;
-use crate::ui::theme::{self, ACCENT, BG_WELL, GOLD, MUTED, TEXT, TEXT_DIM};
+use crate::ui::theme::{self, ACCENT, BG_WELL, DANGER, GOLD, MUTED, TEXT, TEXT_DIM};
 use crate::ui::widgets::{
     ghost_button, metric_chip, nav_item, page_subtitle, page_title, pill_toggle, primary_button,
     section_title, upgrade_buy_row, BuyAction,
 };
 
+use super::keybinds::{self, BindAction};
 use super::util::{format_length, upgrade_effect_blurb};
 use super::{HubTab, OsuIdleApp, Screen};
 
@@ -66,6 +68,9 @@ impl OsuIdleApp {
                     (HubTab::Settings, "Settings"),
                 ] {
                     if nav_item(ui, label, self.hub_tab == tab).clicked() {
+                        if self.hub_tab == HubTab::Settings && tab != HubTab::Settings {
+                            self.rebind_capture = None;
+                        }
                         self.hub_tab = tab;
                     }
                     ui.add_space(2.0);
@@ -79,7 +84,7 @@ impl OsuIdleApp {
                             ui.label(
                                 RichText::new("Auto live")
                                     .strong()
-                                    .size(13.0)
+                                    .size(theme::FONT_CAPTION)
                                     .color(ACCENT),
                             );
                             ui.label(
@@ -88,12 +93,12 @@ impl OsuIdleApp {
                                     live.accuracy(),
                                     live.miss_rate()
                                 ))
-                                .small()
+                                .size(theme::FONT_CAPTION)
                                 .color(TEXT),
                             );
                             ui.label(
                                 RichText::new(format!("{:.1} PP/s", live.pps()))
-                                    .small()
+                                    .size(theme::FONT_CAPTION)
                                     .color(MUTED),
                             );
                         });
@@ -105,7 +110,7 @@ impl OsuIdleApp {
                             self.game.save.prestige_rank.as_str(),
                             self.game.collection_mult()
                         ))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                     );
                 });
@@ -165,20 +170,67 @@ impl OsuIdleApp {
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Filter").color(MUTED));
+            ui.label(
+                RichText::new("Filter")
+                    .size(theme::FONT_CAPTION)
+                    .color(MUTED),
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut self.library.filter)
-                    .desired_width(280.0)
+                    .desired_width(240.0)
                     .hint_text("artist, title, mapper, stars…"),
             );
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Sort")
+                    .size(theme::FONT_CAPTION)
+                    .color(MUTED),
+            );
+            let mut sort = self.library.sort;
+            egui::ComboBox::from_id_salt("library_sort")
+                .selected_text(sort.label())
+                .width(128.0)
+                .show_ui(ui, |ui| {
+                    for option in LibrarySort::ALL {
+                        ui.selectable_value(&mut sort, option, option.label());
+                    }
+                });
+            if sort != self.library.sort {
+                // Preserve selection across reordering by map key.
+                let selected_key = self
+                    .selected_local
+                    .and_then(|i| self.library.entries.get(i))
+                    .map(|e| e.map.key());
+                self.library.set_sort(sort);
+                self.selected_local =
+                    selected_key.and_then(|key| {
+                        self.library
+                            .entries
+                            .iter()
+                            .position(|e| e.map.key() == key)
+                    });
+            }
             ui.add_space(12.0);
-            let relax_on = self.game.relax_enabled;
-            if pill_toggle(ui, "Relax", relax_on).clicked() {
-                let first = !self.game.save.seen_hints.relax;
-                self.game.toggle_relax();
-                if first && self.game.relax_enabled {
-                    self.show_relax_hint = true;
+            let relax_unlocked = self.game.relax_unlocked();
+            if relax_unlocked {
+                let relax_on = self.game.relax_enabled;
+                if pill_toggle(ui, "Relax", relax_on).clicked() {
+                    let first = !self.game.save.seen_hints.relax;
+                    self.game.toggle_relax();
+                    if first && self.game.relax_enabled {
+                        self.show_relax_hint = true;
+                    }
                 }
+            } else {
+                let rank = self.game.relax_unlock_rank().as_str();
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = pill_toggle(ui, "Relax", false);
+                });
+                ui.label(
+                    RichText::new(format!("Unlocks at Rank {rank} + 2.5k lifetime PP"))
+                        .size(theme::FONT_CAPTION)
+                        .color(MUTED),
+                );
             }
         });
 
@@ -187,7 +239,11 @@ impl OsuIdleApp {
         } else {
             self.status.clone()
         };
-        ui.label(RichText::new(status).small().color(MUTED));
+        ui.label(
+            RichText::new(status)
+                .size(theme::FONT_CAPTION)
+                .color(MUTED),
+        );
         ui.add_space(8.0);
 
         let avail = ui.available_height();
@@ -198,33 +254,15 @@ impl OsuIdleApp {
                 ui.set_width(ui.available_width() * 0.58);
                 section_title(ui, "Library");
 
-                let q = self.library.filter.trim().to_lowercase();
-                let indices: Vec<usize> = self
-                    .library
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        if q.is_empty() {
-                            return true;
-                        }
-                        let hay = format!(
-                            "{} {} {} {} {}",
-                            e.map.display_artist(),
-                            e.map.display_title(),
-                            e.map.creator,
-                            e.map.version,
-                            e.map.star_rating
-                        )
-                        .to_lowercase();
-                        hay.contains(&q)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
+                let indices = self.library.filtered_indices().to_vec();
 
-                let arrow_up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                let arrow_down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let (arrow_up, arrow_down, enter) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::Enter),
+                    )
+                });
                 if !indices.is_empty() {
                     let cur_pos = self
                         .selected_local
@@ -237,11 +275,12 @@ impl OsuIdleApp {
                         self.selected_local = Some(indices[next]);
                     } else if enter {
                         if let Some(pos) = cur_pos {
-                            let entry = &self.library.entries[indices[pos]];
-                            let key = entry.map.key();
-                            let gate = self.game.map_gate_info(&key, entry.map.star_rating);
+                            let idx = indices[pos];
+                            let entry = &self.library.entries[idx];
+                            let gate = self.game.map_gate_info(&entry.key, entry.map.star_rating);
                             if gate.unlocked {
-                                self.play_map(ctx, entry.map.clone());
+                                let map = entry.map.clone();
+                                self.play_map(ctx, map);
                             }
                         }
                     }
@@ -262,12 +301,30 @@ impl OsuIdleApp {
                     .show_rows(ui, ROW_HEIGHT, indices.len(), |ui, row_range| {
                         for row in row_range {
                             let idx = indices[row];
-                            // Clone only visible rows (virtualized); avoids borrowing library across UI mut.
-                            let map = self.library.entries[idx].map.clone();
+                            // Pull display fields without cloning the full Beatmap (hit objects).
+                            let (
+                                artist,
+                                title,
+                                version,
+                                creator,
+                                stars,
+                                length_ms,
+                                key,
+                            ) = {
+                                let e = &self.library.entries[idx];
+                                (
+                                    e.map.display_artist_str().to_string(),
+                                    e.map.display_title_str().to_string(),
+                                    e.map.version.clone(),
+                                    e.map.creator.clone(),
+                                    e.map.star_rating,
+                                    e.map.length_ms,
+                                    e.key.clone(),
+                                )
+                            };
                             let selected = self.selected_local == Some(idx);
-                            let key = map.key();
-                            let gate = self.game.map_gate_info(&key, map.star_rating);
-                            let len = format_length(map.length_ms);
+                            let gate = self.game.map_gate_info(&key, stars);
+                            let len = format_length(length_ms);
 
                             let frame = if selected {
                                 theme::glass_frame_selected()
@@ -279,24 +336,16 @@ impl OsuIdleApp {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} — {}",
-                                                    map.display_artist(),
-                                                    map.display_title()
-                                                ))
+                                                RichText::new(format!("{artist} — {title}"))
                                                 .size(theme::FONT_BODY)
                                                 .strong()
                                                 .color(if selected { TEXT } else { TEXT_DIM }),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "[{}]  ·  mapped by {}  ·  {:.2}★  ·  {}",
-                                                    map.version,
-                                                    map.creator,
-                                                    map.star_rating,
-                                                    len
+                                                    "[{version}]  ·  mapped by {creator}  ·  {stars:.2}★  ·  {len}"
                                                 ))
-                                                .small()
+                                                .size(theme::FONT_CAPTION)
                                                 .color(MUTED),
                                             );
                                             if !gate.unlocked {
@@ -306,7 +355,7 @@ impl OsuIdleApp {
                                                         gate.required_rank.as_str(),
                                                         format_num(gate.unlock_cost)
                                                     ))
-                                                    .small()
+                                                    .size(theme::FONT_CAPTION)
                                                     .color(Color32::from_rgb(251, 146, 60)),
                                                 );
                                             }
@@ -317,7 +366,9 @@ impl OsuIdleApp {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 if gate.unlocked {
                                                     if primary_button(ui, "Play").clicked() {
-                                                        self.play_map(ctx, map.clone());
+                                                        let map =
+                                                            self.library.entries[idx].map.clone();
+                                                        self.play_map(ctx, map);
                                                     }
                                                 } else {
                                                     let can = self.game.save.pp >= gate.unlock_cost;
@@ -333,12 +384,10 @@ impl OsuIdleApp {
                                                         {
                                                             if self.game.try_unlock_map(
                                                                 &key,
-                                                                map.star_rating,
+                                                                stars,
                                                             ) {
-                                                                self.status = format!(
-                                                                    "Unlocked {}",
-                                                                    map.display_title()
-                                                                );
+                                                                self.status =
+                                                                    format!("Unlocked {title}");
                                                             } else {
                                                                 self.status =
                                                                     "Not enough PP to unlock"
@@ -365,26 +414,54 @@ impl OsuIdleApp {
 
             ui.vertical(|ui| {
                 section_title(ui, "Online mirror");
+                let mirror_busy = self.mirror_job_busy();
+                let searching = self
+                    .mirror_job
+                    .as_ref()
+                    .is_some_and(|j| j.kind == MirrorJobKind::Search);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.mirror_query)
                             .desired_width(180.0)
-                            .hint_text("search query"),
+                            .hint_text("search query")
+                            .interactive(!mirror_busy),
                     );
-                    if ghost_button(ui, "Search").clicked() {
-                        match search_mirror(&self.mirror_cfg, &self.mirror_query, 20) {
-                            Ok(hits) => {
-                                self.status = format!("Mirror returned {} sets", hits.len());
-                                self.mirror_hits = hits;
-                                self.selected_mirror = None;
-                            }
-                            Err(e) => {
-                                self.status = format!("Mirror search error: {e}");
-                                self.mirror_hits.clear();
-                            }
-                        }
+                    let search_label = if searching {
+                        "Searching…"
+                    } else {
+                        "Search"
+                    };
+                    if ghost_button(ui, search_label).clicked() && !mirror_busy {
+                        self.mirror_busy_label = "Searching mirror…".into();
+                        self.status = self.mirror_busy_label.clone();
+                        self.mirror_job = Some(spawn_search(
+                            self.mirror_cfg.clone(),
+                            self.mirror_query.clone(),
+                            20,
+                        ));
+                    }
+                    if mirror_busy && ghost_button(ui, "Cancel").clicked() {
+                        self.cancel_mirror_job();
                     }
                 });
+
+                if !self.mirror_busy_label.is_empty() {
+                    ui.label(
+                        RichText::new(&self.mirror_busy_label)
+                            .small()
+                            .color(ACCENT),
+                    );
+                }
+                if let Some((received, total)) = self.mirror_download_progress {
+                    let frac = match total {
+                        Some(t) if t > 0 => (received as f32 / t as f32).clamp(0.0, 1.0),
+                        _ => ((received as f32 / (8.0 * 1024.0 * 1024.0)) % 1.0).clamp(0.05, 0.95),
+                    };
+                    let bar = egui::ProgressBar::new(frac)
+                        .desired_width(ui.available_width())
+                        .animate(total.is_none());
+                    ui.add(bar);
+                }
 
                 egui::ScrollArea::vertical()
                     .id_salt("mirror_scroll")
@@ -406,9 +483,13 @@ impl OsuIdleApp {
                                     Color32::from_rgba_unmultiplied(148, 163, 184, 40),
                                 )
                             };
+                            let downloading_this = self.mirror_job.as_ref().is_some_and(|j| {
+                                j.kind == MirrorJobKind::Download && j.set_id == Some(hit.set_id)
+                            });
                             theme::glass_frame().stroke(stroke).show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("{} — {}", hit.artist, hit.title))
+                                        .size(theme::FONT_BODY)
                                         .strong()
                                         .color(TEXT),
                                 );
@@ -417,34 +498,33 @@ impl OsuIdleApp {
                                         "mapped by {}  ·  set {}",
                                         hit.creator, hit.set_id
                                     ))
-                                    .small()
+                                    .size(theme::FONT_CAPTION)
                                     .color(MUTED),
                                 );
-                                ui.label(RichText::new(&diff_summary).small().color(MUTED));
+                                ui.label(RichText::new(&diff_summary).size(theme::FONT_CAPTION).color(MUTED));
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     if ghost_button(ui, "Select").clicked() {
                                         self.selected_mirror = Some(i);
                                     }
-                                    if primary_button(ui, "Download set").clicked() {
+                                    let dl_label = if downloading_this {
+                                        "Downloading…"
+                                    } else {
+                                        "Download set"
+                                    };
+                                    if primary_button(ui, dl_label).clicked()
+                                        && !self.mirror_job_busy()
+                                    {
                                         let cache = self.library.mirror_cache_dir();
-                                        match download_set_to_cache(
-                                            &self.mirror_cfg,
+                                        self.mirror_download_progress = Some((0, None));
+                                        self.mirror_busy_label =
+                                            format!("Downloading set {}…", hit.set_id);
+                                        self.status = self.mirror_busy_label.clone();
+                                        self.mirror_job = Some(spawn_download(
+                                            self.mirror_cfg.clone(),
                                             hit.set_id,
-                                            &cache,
-                                        ) {
-                                            Ok(maps) => {
-                                                self.library.rescan();
-                                                self.status = format!(
-                                                    "Cached set {} ({} diffs)",
-                                                    hit.set_id,
-                                                    maps.len()
-                                                );
-                                            }
-                                            Err(e) => {
-                                                self.status = format!("Download failed: {e}");
-                                            }
-                                        }
+                                            cache,
+                                        ));
                                     }
                                 });
                             });
@@ -521,7 +601,7 @@ impl OsuIdleApp {
                 );
                 ui.label(
                     RichText::new("Clears and grades persist across prestige.")
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                 );
                 ui.add_space(6.0);
@@ -544,7 +624,7 @@ impl OsuIdleApp {
                             rec.best_combo,
                             format_num(rec.total_pp_from_map)
                         ))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                     );
                 }
@@ -554,7 +634,7 @@ impl OsuIdleApp {
                             "…and {} more",
                             self.game.save.map_records.len() - 12
                         ))
-                        .small()
+                        .size(theme::FONT_CAPTION)
                         .color(MUTED),
                     );
                 }
@@ -571,7 +651,7 @@ impl OsuIdleApp {
                 ui.label(
                     RichText::new("Auto is locked")
                         .strong()
-                        .size(16.0)
+                        .size(theme::FONT_METRIC)
                         .color(TEXT),
                 );
                 ui.label(
@@ -590,7 +670,7 @@ impl OsuIdleApp {
                     RichText::new(
                         "Auto plays maps for you (weaker than a good human). Upgrade accuracy, reliability, aim, star cap, and playlist slots.",
                     )
-                    .small()
+                    .size(theme::FONT_CAPTION)
                     .color(TEXT),
                 );
                 if ghost_button(ui, "Dismiss tip").clicked() {
@@ -636,7 +716,7 @@ impl OsuIdleApp {
                 self.game.save.auto_playlist.len(),
                 self.game.playlist_slots()
             ))
-            .small()
+            .size(theme::FONT_CAPTION)
             .color(MUTED),
         );
 
@@ -698,7 +778,7 @@ impl OsuIdleApp {
         page_subtitle(ui, "Prestige for a permanent PP multiplier.");
         ui.label(
             RichText::new("Prestige resets active upgrades but keeps collection and Auto progress.")
-                .small()
+                .size(theme::FONT_CAPTION)
                 .color(MUTED),
         );
         ui.add_space(12.0);
@@ -709,7 +789,7 @@ impl OsuIdleApp {
             ui.label(
                 RichText::new(format!("Current rank {}", info.rank.as_str()))
                     .strong()
-                    .size(22.0)
+                    .size(theme::FONT_TITLE)
                     .color(TEXT),
             );
             ui.label(
@@ -717,7 +797,7 @@ impl OsuIdleApp {
             );
             ui.label(
                 RichText::new(format!("Lifetime PP {}", format_num(info.total_pp)))
-                    .small()
+                    .size(theme::FONT_CAPTION)
                     .color(MUTED),
             );
             ui.add_space(10.0);
@@ -734,6 +814,7 @@ impl OsuIdleApp {
                         self.game.try_prestige();
                         self.music.stop();
                         self.bg_texture = None;
+                        self.bg_load_rx = None;
                         self.retry_map = None;
                         self.game.start_sequencer(now);
                         self.paused = false;
@@ -743,7 +824,7 @@ impl OsuIdleApp {
                 if !info.ready {
                     ui.label(
                         RichText::new("Keep earning lifetime PP to unlock the next rank.")
-                            .small()
+                            .size(theme::FONT_CAPTION)
                             .color(MUTED),
                     );
                 }
@@ -754,8 +835,10 @@ impl OsuIdleApp {
     }
 
     pub(crate) fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        self.poll_rebind_capture(ui.ctx());
+
         page_title(ui, "Settings");
-        page_subtitle(ui, "Audio, motion, and local preferences.");
+        page_subtitle(ui, "Audio, motion, offset, and local preferences.");
         ui.add_space(8.0);
 
         theme::glass_frame().show(ui, |ui| {
@@ -789,11 +872,99 @@ impl OsuIdleApp {
                 self.game.save.settings.reduced_motion = rm;
                 self.game.persist();
             }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Universal offset").strong());
+            let mut offset = self.game.save.settings.audio_offset_ms;
+            if ui
+                .add(
+                    egui::Slider::new(&mut offset, -150..=150)
+                        .text("ms")
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                self.game.save.settings.audio_offset_ms = offset;
+                self.game.persist();
+            }
+            ui.label(
+                RichText::new("Positive = hit objects later relative to the song (stable-style).")
+                    .size(theme::FONT_CAPTION)
+                    .color(MUTED),
+            );
+
+            let hit_a = keybinds::key_display(self.hit_key_primary());
+            let hit_b = keybinds::key_display(self.hit_key_secondary());
+            ui.horizontal(|ui| {
+                if self.offset_cal.active {
+                    if ghost_button(ui, "Stop calibration").clicked() {
+                        self.offset_cal.active = false;
+                        self.offset_cal.samples.clear();
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Tap {hit_a}/{hit_b} with the ticks… ({}/8)",
+                            self.offset_cal.samples.len()
+                        ))
+                        .color(ACCENT),
+                    );
+                } else if primary_button(ui, "Calibrate offset").clicked() {
+                    self.rebind_capture = None;
+                    self.offset_cal = super::OffsetCalibrator {
+                        active: true,
+                        next_tick: std::time::Instant::now(),
+                        interval_ms: 500,
+                        samples: Vec::new(),
+                        last_tick_at: std::time::Instant::now(),
+                    };
+                    self.status =
+                        format!("Metronome on — tap {hit_a}/{hit_b} on each tick.");
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("Keybinds").strong());
+            ui.label(
+                RichText::new("Click a bind, then press a key. Escape cancels. Conflicts swap.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+
+            for action in BindAction::ALL {
+                self.draw_rebind_row(ui, *action);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ghost_button(ui, "Reset keys to default").clicked() {
+                    keybinds::reset_keybinds(&mut self.game.save.settings);
+                    self.rebind_capture = None;
+                    self.game.persist();
+                    self.status = "Keybinds reset to Z / X / Escape.".into();
+                }
+                if self.rebind_capture.is_some() {
+                    ui.label(RichText::new("Listening for key…").color(ACCENT));
+                }
+            });
+
             ui.add_space(8.0);
-            ui.label(RichText::new("Keys: Z / X (or click) to hit").color(MUTED));
             ui.label(
                 RichText::new(format!(
-                    "CS radius: {:.2} osu!px  ·  scale {:.2}",
+                    "Hit with {hit_a} / {hit_b} (or click) — one hit per keydown"
+                ))
+                .color(MUTED),
+            );
+            if let Some(skin) = &self.skin {
+                ui.label(
+                    RichText::new(format!("Skin: {}", skin.config.name))
+                        .size(theme::FONT_CAPTION)
+                        .color(MUTED),
+                );
+            }
+            ui.label(
+                RichText::new(format!(
+                    "CS radius: {:.2} osu!px  ·  scale {:.2}  ·  refresh uncapped",
                     if self.game.mode == PlayMode::Map {
                         self.game.visual_radius_osu_current()
                     } else {
@@ -801,10 +972,100 @@ impl OsuIdleApp {
                     },
                     self.game.scale
                 ))
-                .small()
+                .size(theme::FONT_CAPTION)
                 .color(MUTED),
             );
         });
+    }
+
+    fn draw_rebind_row(&mut self, ui: &mut egui::Ui, action: BindAction) {
+        let capturing = self.rebind_capture == Some(action);
+        let key = keybinds::resolve_key(&self.game.save.settings, action);
+        let key_label = if capturing {
+            "Press a key…".to_string()
+        } else {
+            keybinds::key_display(key)
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(action.label()).color(TEXT_DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = if capturing {
+                    primary_button(ui, key_label)
+                } else {
+                    ghost_button(ui, key_label)
+                };
+                if btn.clicked() {
+                    if capturing {
+                        self.rebind_capture = None;
+                        self.status.clear();
+                    } else {
+                        self.offset_cal.active = false;
+                        self.rebind_capture = Some(action);
+                        self.status = format!(
+                            "Rebinding {} — press a key (Escape to cancel).",
+                            action.label()
+                        );
+                    }
+                }
+            });
+        });
+
+        if capturing {
+            ui.label(
+                RichText::new("Waiting for key press…")
+                    .small()
+                    .color(DANGER),
+            );
+        }
+    }
+
+    /// Capture the next key while a Settings rebind row is armed.
+    fn poll_rebind_capture(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.rebind_capture else {
+            return;
+        };
+
+        // Escape always cancels capture (even when rebinding Pause).
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.rebind_capture = None;
+            self.status = "Rebind cancelled.".into();
+            return;
+        }
+
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+        });
+
+        let Some(key) = pressed else {
+            return;
+        };
+        if key == egui::Key::Escape {
+            return;
+        }
+
+        let swapped = keybinds::assign_key(&mut self.game.save.settings, action, key);
+        self.rebind_capture = None;
+        self.game.persist();
+
+        let label = keybinds::key_display(key);
+        self.status = if let Some(other) = swapped {
+            format!(
+                "{} → {label} (swapped with {}).",
+                action.label(),
+                other.label()
+            )
+        } else {
+            format!("{} → {label}.", action.label())
+        };
     }
 
     pub(crate) fn apply_buy_action(&mut self, id: UpgradeId, action: BuyAction, auto: bool) {

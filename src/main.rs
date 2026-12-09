@@ -12,12 +12,14 @@ mod ui;
 use app::OsuIdleApp;
 
 fn main() -> eframe::Result<()> {
+    // Prefer uncapped refresh for lower input latency; Settings can note vsync tradeoff.
+    // eframe 0.31: vsync false lets the compositor present as fast as the GPU allows.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
             .with_title("osu! Idle"),
-        vsync: true,
+        vsync: false,
         ..Default::default()
     };
 

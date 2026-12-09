@@ -226,7 +226,11 @@ pub fn nav_item(ui: &mut Ui, label: impl Into<WidgetText>, selected: bool) -> Re
             ui,
             Some(egui::TextWrapMode::Truncate),
             rect.width() - 28.0,
-            FontId::proportional(if selected { 15.5 } else { 15.0 }),
+            FontId::proportional(if selected {
+                theme::FONT_BODY + 0.5
+            } else {
+                theme::FONT_BODY
+            }),
         );
         let text_pos = egui::pos2(
             rect.left() + 18.0,

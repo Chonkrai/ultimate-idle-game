@@ -139,6 +139,8 @@ pub struct HitCircle {
     pub missed: bool,
     pub stack_height: i32,
     pub combo_color: usize,
+    /// 1-based combo index drawn on the hitcircle (resets on new combo).
+    pub combo_number: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -189,11 +191,30 @@ pub struct UpgradeDef {
 pub struct Settings {
     pub master_volume: f32,
     pub hitsounds: bool,
+    /// Hit key 1 (legacy field name; default Z). Stored as egui `Key::name`.
     pub key_z: String,
+    /// Hit key 2 (legacy field name; default X).
     pub key_x: String,
+    /// Pause / resume during play (default Escape).
+    #[serde(default = "default_key_pause")]
+    pub key_pause: String,
     pub reduced_motion: bool,
     #[serde(default)]
     pub music_volume: f32,
+    /// Global audio/visual offset in ms. Positive = hit later relative to song.
+    #[serde(default)]
+    pub audio_offset_ms: i32,
+    /// Prefer uncapped / non-vsync refresh when the backend allows it.
+    #[serde(default = "default_true")]
+    pub uncapped_refresh: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_key_pause() -> String {
+    "Escape".into()
 }
 
 impl Default for Settings {
@@ -201,10 +222,13 @@ impl Default for Settings {
         Self {
             master_volume: 0.55,
             hitsounds: true,
-            key_z: "z".into(),
-            key_x: "x".into(),
+            key_z: "Z".into(),
+            key_x: "X".into(),
+            key_pause: default_key_pause(),
             reduced_motion: false,
             music_volume: 0.45,
+            audio_offset_ms: 0,
+            uncapped_refresh: true,
         }
     }
 }

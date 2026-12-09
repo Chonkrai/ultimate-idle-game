@@ -10,16 +10,16 @@ use super::auto::{
 use super::balance::{
     approach_ms, collection_multiplier, combo_multiplier, cs_radius_osu, current_bpm,
     estimate_auto_pp_per_sec, estimate_pp_per_sec, first_clear_bonus_pp, grade_clear_bonus_pp,
-    hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked,
+    hit_windows, hit_windows_for_od, idle_efficiency, is_map_unlocked, is_relax_unlocked,
     judgment_base_pp, map_hit_pp_scale, map_unlock_cost, next_prestige, preempt_ms_from_ar,
-    prestige_cost, prestige_mult, relax_pp_mult, required_rank_for_stars, upgrade_cost,
+    prestige_cost, prestige_mult, relax_effectiveness, required_rank_for_stars, upgrade_cost,
     upgrade_effect, visual_radius_osu, FIXED_CS, MAX_ACTIVE_CIRCLES, PLAYFIELD_H, PLAYFIELD_W,
-    UPGRADES,
+    RELAX_UNLOCK_RANK, UPGRADES,
 };
 use super::patterns::{schedule_next_pattern, ScheduledNote, SequencerState};
 use super::save::{
     buy_auto_upgrade, buy_upgrade, can_buy, can_buy_auto, can_prestige, compute_offline,
-    do_prestige, load_save, persist_save,
+    do_prestige, load_save, persist_save, persist_save_blocking,
 };
 use super::stacking::restack_active;
 use super::types::{
@@ -37,6 +37,8 @@ pub struct MapSession {
     pub map: Beatmap,
     pub object_index: usize,
     pub combo_color: usize,
+    /// 1-based combo serial for hitcircle numbers (resets on new_combo).
+    pub combo_serial: u32,
     pub map_hits300: u64,
     pub map_hits100: u64,
     pub map_hits50: u64,
@@ -68,7 +70,7 @@ pub struct Game {
     pub cursor_y: f32,
     pub cursor_in_field: bool,
     pub key_pressed: bool,
-    pub cursor_trail: Vec<(f32, f32, f64)>,
+    pub cursor_trail: std::collections::VecDeque<(f32, f32, f64)>,
     pub pending_offline: Option<OfflineSummary>,
     pub scale: f32,
     pub origin: (f32, f32),
@@ -77,7 +79,7 @@ pub struct Game {
     pub pending_results: Option<MapResults>,
     pub relax_enabled: bool,
     pub auto_live: AutoLiveStats,
-    note_queue: Vec<ScheduledNote>,
+    note_queue: std::collections::VecDeque<ScheduledNote>,
     seq: SequencerState,
     next_id: u64,
     idle_acc: f64,
@@ -142,7 +144,11 @@ impl Game {
             pending = Some(summary);
         }
 
-        let prefer_relax = save.prefer_relax;
+        let relax_ok = is_relax_unlocked(save.prestige_rank, save.total_pp_earned);
+        let prefer_relax = save.prefer_relax && relax_ok;
+        if save.prefer_relax && !relax_ok {
+            save.prefer_relax = false;
+        }
         Self {
             save,
             circles: Vec::new(),
@@ -153,7 +159,7 @@ impl Game {
             cursor_y: PLAYFIELD_H * 0.5,
             cursor_in_field: false,
             key_pressed: false,
-            cursor_trail: Vec::new(),
+            cursor_trail: std::collections::VecDeque::new(),
             pending_offline: pending,
             scale: 1.0,
             origin: (0.0, 0.0),
@@ -162,7 +168,7 @@ impl Game {
             pending_results: None,
             relax_enabled: prefer_relax,
             auto_live: AutoLiveStats::default(),
-            note_queue: Vec::new(),
+            note_queue: std::collections::VecDeque::new(),
             seq: SequencerState::default(),
             next_id: 1,
             idle_acc: 0.0,
@@ -179,14 +185,26 @@ impl Game {
     }
 
     pub fn set_playfield_layout(&mut self, screen_rect: egui::Rect) {
-        let sx = screen_rect.width() / PLAYFIELD_W;
-        let sy = screen_rect.height() / PLAYFIELD_H;
-        self.scale = sx.min(sy);
+        use super::balance::PLAYFIELD_MARGIN_FRAC;
+        let margin = screen_rect.width().min(screen_rect.height()) * PLAYFIELD_MARGIN_FRAC;
+        let inner = screen_rect.shrink(margin);
+        // Guard against degenerate / pre-layout rects that would explode sprite sizes.
+        let sx = if inner.width() > 1.0 {
+            inner.width() / PLAYFIELD_W
+        } else {
+            1.0
+        };
+        let sy = if inner.height() > 1.0 {
+            inner.height() / PLAYFIELD_H
+        } else {
+            1.0
+        };
+        self.scale = sx.min(sy).clamp(0.05, 8.0);
         let pw = PLAYFIELD_W * self.scale;
         let ph = PLAYFIELD_H * self.scale;
         self.origin = (
-            screen_rect.min.x + (screen_rect.width() - pw) * 0.5,
-            screen_rect.min.y + (screen_rect.height() - ph) * 0.5,
+            inner.min.x + (inner.width() - pw) * 0.5,
+            inner.min.y + (inner.height() - ph) * 0.5,
         );
     }
 
@@ -252,8 +270,17 @@ impl Game {
         }
     }
 
+    pub fn fade_in_ms(&self) -> f64 {
+        super::balance::fade_in_ms_from_ar(self.map_ar())
+    }
+
     pub fn windows(&self) -> super::balance::HitWindow {
         hit_windows_for_od(self.map_od())
+    }
+
+    /// Audio offset (ms) from settings — positive delays hit timing relative to audio.
+    pub fn audio_offset_ms(&self) -> f64 {
+        self.save.settings.audio_offset_ms as f64
     }
 
     pub fn start_sequencer(&mut self, now: f64) {
@@ -271,12 +298,14 @@ impl Game {
         self.popups.clear();
         self.bursts.clear();
         self.particles.clear();
+        self.cursor_trail.clear();
         self.save.combo = 0;
         self.auto_live = AutoLiveStats::default();
         self.map_session = Some(MapSession {
             map,
             object_index: 0,
             combo_color: 0,
+            combo_serial: 0,
             map_hits300: 0,
             map_hits100: 0,
             map_hits50: 0,
@@ -297,12 +326,8 @@ impl Game {
     /// `now` is audio clock ms in map mode, wall/egui ms in endless.
     pub fn update(&mut self, dt_ms: f64, now: f64) {
         self.cursor_trail.retain(|(_, _, t)| now - t < 200.0);
-        if self.cursor_in_field
-            || self.save.upgrades.autopilot > 0
-            || self.save.auto_enabled
-        {
-            self.sample_trail(now);
-        }
+        // Trail follows the skin cursor anywhere (OS cursor is hidden for the whole window).
+        self.sample_trail(now);
 
         match self.mode {
             PlayMode::Endless => self.advance_sequencer(now),
@@ -336,8 +361,11 @@ impl Game {
         });
 
         // Relax: auto-click when cursor is over a circle near perfect timing.
-        if self.relax_enabled && !self.save.auto_enabled {
+        if self.relax_enabled && self.relax_unlocked() && !self.save.auto_enabled {
             self.relax_tick(now);
+        } else if self.relax_enabled && !self.relax_unlocked() {
+            self.relax_enabled = false;
+            self.save.prefer_relax = false;
         }
 
         // Full Auto on maps / endless
@@ -388,9 +416,9 @@ impl Game {
         }
         self.last_trail = now;
         self.cursor_trail
-            .push((self.cursor_x, self.cursor_y, now));
-        if self.cursor_trail.len() > 24 {
-            self.cursor_trail.remove(0);
+            .push_back((self.cursor_x, self.cursor_y, now));
+        while self.cursor_trail.len() > 24 {
+            self.cursor_trail.pop_front();
         }
     }
 
@@ -425,13 +453,15 @@ impl Game {
             && self.active_count() < MAX_ACTIVE_CIRCLES
             && self.note_queue[0].hit_at - ap <= now
         {
-            let note = self.note_queue.remove(0);
+            let note = self.note_queue.pop_front().expect("queue non-empty");
             if note.hit_at + windows.miss < now {
                 continue;
             }
             let id = self.next_id;
             self.next_id += 1;
             let color = self.seq.combo_color;
+            self.seq.combo_serial = self.seq.combo_serial.saturating_add(1).max(1);
+            let combo_number = self.seq.combo_serial;
             self.circles.push(HitCircle {
                 id,
                 base_x: note.x,
@@ -444,6 +474,7 @@ impl Game {
                 missed: false,
                 stack_height: 0,
                 combo_color: color,
+                combo_number,
             });
             spawned = true;
         }
@@ -466,32 +497,51 @@ impl Game {
         let cs = session.map.cs;
 
         let mut spawned = false;
-        while session.object_index < session.map.hit_objects.len()
-            && self.circles.iter().filter(|c| !c.hit && !c.missed).count() < MAX_ACTIVE_CIRCLES * 2
-        {
+        // No active-cap delay: spawn every playable object as soon as it enters
+        // the approach window so timing matches the .osu from the first note.
+        while session.object_index < session.map.hit_objects.len() {
             let obj = &session.map.hit_objects[session.object_index];
             let hit_at = obj.time_ms;
             if hit_at - ap > now + 50.0 {
                 break;
             }
+
             if obj.new_combo {
                 session.combo_color = (session.combo_color + 1) % 5;
+                session.combo_serial = 0;
             }
+
+            // Exact map mode: only real tap objects (circles + slider heads).
+            // Do not inject synthetic slider tails / spinner midpoints / endless patterns.
+            let playable = matches!(
+                obj.kind,
+                crate::beatmap::HitObjectKind::Circle | crate::beatmap::HitObjectKind::SliderHead
+            );
+            if !playable {
+                session.object_index += 1;
+                continue;
+            }
+
+            session.combo_serial = session.combo_serial.saturating_add(1).max(1);
             let color = session.combo_color;
+            let combo_number = session.combo_serial;
             let id = self.next_id;
             self.next_id += 1;
+            let x = obj.x.clamp(0.0, PLAYFIELD_W);
+            let y = obj.y.clamp(0.0, PLAYFIELD_H);
             self.circles.push(HitCircle {
                 id,
-                base_x: obj.x.clamp(0.0, PLAYFIELD_W),
-                base_y: obj.y.clamp(0.0, PLAYFIELD_H),
-                x: obj.x.clamp(0.0, PLAYFIELD_W),
-                y: obj.y.clamp(0.0, PLAYFIELD_H),
+                base_x: x,
+                base_y: y,
+                x,
+                y,
                 hit_at,
                 expire_at: hit_at + windows.miss,
                 hit: false,
                 missed: false,
                 stack_height: 0,
                 combo_color: color,
+                combo_number,
             });
             session.object_index += 1;
             spawned = true;
@@ -512,6 +562,9 @@ impl Game {
         self.circles.iter().filter(|c| !c.hit && !c.missed).count()
     }
 
+    /// Human keydown / click. Targets the earliest unhit circle under the cursor
+    /// (no global note-lock — later stacked/nearby circles remain hittable).
+    /// Too early (before hit_at − miss) → ignored. Inside miss but outside 50 → Miss.
     pub fn try_hit(&mut self, now: f64) {
         if self.save.auto_enabled {
             return; // human input ignored while full Auto runs
@@ -520,6 +573,7 @@ impl Game {
         let windows = self.windows();
         let (cx, cy) = (self.cursor_x, self.cursor_y);
 
+        // Earliest-under-cursor (not global earliest-unhit).
         let mut best: Option<usize> = None;
         let mut best_time = f64::INFINITY;
         for (i, c) in self.circles.iter().enumerate() {
@@ -528,28 +582,46 @@ impl Game {
             }
             let dx = cx - c.x;
             let dy = cy - c.y;
-            if dx * dx + dy * dy <= radius * radius && c.hit_at < best_time {
+            if dx * dx + dy * dy > radius * radius {
+                continue;
+            }
+            if c.hit_at < best_time {
                 best_time = c.hit_at;
                 best = Some(i);
             }
         }
         let Some(i) = best else { return };
+
         let hit_at = self.circles[i].hit_at;
-        let id = self.circles[i].id;
-        let err = (now - hit_at).abs();
-        if err > windows.ok {
+        let delta = now - hit_at; // negative = early
+        let err = delta.abs();
+
+        // Before the miss window opens: press does nothing.
+        if delta < -windows.miss {
             return;
         }
+
+        let id = self.circles[i].id;
         let judgment = if err <= windows.perfect {
             Judgment::Perfect
         } else if err <= windows.good {
             Judgment::Good
-        } else {
+        } else if err <= windows.ok {
             Judgment::Ok
+        } else if err <= windows.miss {
+            Judgment::Miss
+        } else {
+            // Past miss window — already expired via update; ignore stray press.
+            return;
         };
 
-        self.circles[i].hit = true;
-        self.circles[i].missed = false;
+        if judgment == Judgment::Miss {
+            self.circles[i].hit = false;
+            self.circles[i].missed = true;
+        } else {
+            self.circles[i].hit = true;
+            self.circles[i].missed = false;
+        }
         self.apply_judgment_id(id, judgment, now, HitSource::Human);
     }
 
@@ -747,7 +819,7 @@ impl Game {
 
         match source {
             HitSource::Idle => gained *= 0.85,
-            HitSource::Relax => gained *= relax_pp_mult(u.relax),
+            HitSource::Relax => gained *= relax_effectiveness(u.relax, stars),
             HitSource::Auto => gained *= auto_pp_mult(&self.save.auto_upgrades),
             HitSource::Human | HitSource::Expire => {}
         }
@@ -912,6 +984,11 @@ impl Game {
         persist_save(&mut self.save);
     }
 
+    /// Blocking disk write — use on process exit only.
+    pub fn persist_blocking(&mut self) {
+        persist_save_blocking(&mut self.save);
+    }
+
     pub fn try_buy(&mut self, id: UpgradeId) -> bool {
         if buy_upgrade(&mut self.save, id) {
             self.persist();
@@ -1065,7 +1142,21 @@ impl Game {
         auto_playlist_slots(&self.save.auto_upgrades)
     }
 
+    pub fn relax_unlocked(&self) -> bool {
+        is_relax_unlocked(self.save.prestige_rank, self.save.total_pp_earned)
+    }
+
+    pub fn relax_unlock_rank(&self) -> PrestigeRank {
+        RELAX_UNLOCK_RANK
+    }
+
     pub fn toggle_relax(&mut self) {
+        if !self.relax_unlocked() {
+            self.relax_enabled = false;
+            self.save.prefer_relax = false;
+            self.persist();
+            return;
+        }
         self.relax_enabled = !self.relax_enabled;
         self.save.prefer_relax = self.relax_enabled;
         if self.relax_enabled && !self.save.seen_hints.relax {
@@ -1139,6 +1230,8 @@ pub fn format_num(n: f64) -> String {
     }
 }
 
+/// Fallback combo colours when no skin.ini is loaded (skin module owns the live palette).
+#[allow(dead_code)]
 pub const COMBO_COLORS: [[u8; 4]; 5] = [
     [56, 189, 248, 255],
     [232, 121, 249, 255],
@@ -1146,3 +1239,149 @@ pub const COMBO_COLORS: [[u8; 4]; 5] = [
     [251, 146, 60, 255],
     [129, 140, 248, 255],
 ];
+
+#[cfg(test)]
+mod hit_feel_tests {
+    use super::*;
+    use crate::game::types::HitCircle;
+
+    fn push_circle(game: &mut Game, id: u64, x: f32, y: f32, hit_at: f64) {
+        let miss = game.windows().miss;
+        game.circles.push(HitCircle {
+            id,
+            base_x: x,
+            base_y: y,
+            x,
+            y,
+            hit_at,
+            expire_at: hit_at + miss,
+            hit: false,
+            missed: false,
+            stack_height: 0,
+            combo_color: 0,
+            combo_number: 1,
+        });
+    }
+
+    #[test]
+    fn hits_later_circle_under_cursor_without_global_note_lock() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 200.0;
+        game.cursor_y = 200.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0); // earlier, not under cursor
+        push_circle(&mut game, 2, 200.0, 200.0, 1100.0); // later, under cursor
+        game.try_hit(1100.0);
+        assert!(!game.circles[0].hit && !game.circles[0].missed);
+        assert!(game.circles[1].hit);
+    }
+
+    #[test]
+    fn prefers_earliest_among_circles_under_cursor() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        push_circle(&mut game, 2, 102.0, 100.0, 1050.0); // also under cursor, later
+        game.try_hit(1000.0);
+        assert!(game.circles[0].hit);
+        assert!(!game.circles[1].hit && !game.circles[1].missed);
+    }
+
+    #[test]
+    fn early_outside_miss_window_is_ignored() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        let miss = game.windows().miss;
+        game.try_hit(1000.0 - miss - 10.0);
+        assert!(!game.circles[0].hit && !game.circles[0].missed);
+    }
+
+    #[test]
+    fn press_inside_miss_outside_50_is_miss() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        let ok = game.windows().ok;
+        // Just outside 50 window, still inside miss.
+        game.try_hit(1000.0 + ok + 5.0);
+        assert!(game.circles[0].missed);
+        assert!(!game.circles[0].hit);
+    }
+
+    #[test]
+    fn perfect_window_registers_hit() {
+        let mut game = Game::new();
+        game.relax_enabled = false;
+        game.save.auto_enabled = false;
+        game.cursor_x = 100.0;
+        game.cursor_y = 100.0;
+        push_circle(&mut game, 1, 100.0, 100.0, 1000.0);
+        game.try_hit(1000.0);
+        assert!(game.circles[0].hit);
+        assert!(!game.circles[0].missed);
+    }
+
+    #[test]
+    fn map_mode_spawns_only_playable_osu_objects_with_combo_numbers() {
+        use crate::beatmap::parse::parse_osu_str;
+        use std::path::Path;
+
+        const SAMPLE: &str = r#"osu file format v14
+[General]
+AudioFilename: song.mp3
+AudioLeadIn: 0
+
+[Metadata]
+Title: Test
+Artist: Artist
+Creator: Mapper
+Version: Easy
+BeatmapID: 1
+BeatmapSetID: 10
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:3
+OverallDifficulty:4
+ApproachRate:5
+SliderMultiplier:1.4
+
+[TimingPoints]
+0,500,4,2,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+100,100,1500,2,0,B|200:100|300:150,1,150
+256,192,3000,12,0,4000
+"#;
+        let map = parse_osu_str(SAMPLE, Path::new("test.osu")).unwrap();
+        // Parser keeps tails/spinners for stars; gameplay must not spawn them.
+        assert!(map.hit_objects.len() > 2);
+
+        let mut game = Game::new();
+        game.start_map(map);
+        // Inside AR5 preempt of circle (t=1000) and slider head (t=1500); before expire.
+        game.update(16.0, 400.0);
+
+        assert_eq!(game.circles.len(), 2, "only circle + slider head");
+        assert_eq!(game.circles[0].combo_number, 1);
+        assert_eq!(game.circles[1].combo_number, 2);
+        assert!(
+            game.circles.iter().all(|c| !c.hit && !c.missed),
+            "approach-window objects should still be live"
+        );
+        assert_eq!(game.mode, PlayMode::Map);
+        assert!(game.note_queue.is_empty(), "endless patterns must not mix in");
+    }
+}

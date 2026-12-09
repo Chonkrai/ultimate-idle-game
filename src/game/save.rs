@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use super::auto::{auto_upgrade_cost, auto_upgrade_def};
 use super::balance::{SAVE_VERSION, next_prestige, prestige_cost, upgrade_cost, upgrade_def};
@@ -7,6 +9,9 @@ use super::types::{
     AutoUpgrades, OfflineSummary, PrestigeRank, SaveData, SeenHints, Settings, Stats, UpgradeId,
     Upgrades,
 };
+
+/// Single-flight guard so autosave never stacks blocking writers on the UI thread.
+static SAVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub fn default_save() -> SaveData {
     SaveData {
@@ -57,6 +62,8 @@ pub fn load_save() -> (SaveData, u64) {
                 if save.settings.music_volume <= 0.001 {
                     save.settings.music_volume = 0.45;
                 }
+                // key_pause defaults via serde; hit keys may be legacy lowercase — left as-is
+                // (egui Key::from_name accepts both). Invalid strings repaired in app startup.
                 let offline = now_ms().saturating_sub(save.last_save_at);
                 (save, offline)
             }
@@ -66,12 +73,42 @@ pub fn load_save() -> (SaveData, u64) {
     }
 }
 
+/// Snapshot + background write. Never blocks the UI thread on disk I/O.
+/// Compact JSON (not pretty) — same schema, faster serialize, smaller file.
+/// If a write is already in flight, this call is skipped (next autosave retries).
 pub fn persist_save(save: &mut SaveData) {
     save.last_save_at = now_ms();
-    let path = save_path();
-    if let Ok(json) = serde_json::to_string_pretty(save) {
-        let _ = fs::write(path, json);
+    if SAVE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
     }
+    let snapshot = save.clone();
+    let path = save_path();
+    thread::spawn(move || {
+        let _ = write_save_file(&path, &snapshot);
+        SAVE_IN_FLIGHT.store(false, Ordering::Release);
+    });
+}
+
+/// Blocking write used on process exit so the final snapshot is not dropped mid-flight.
+pub fn persist_save_blocking(save: &mut SaveData) {
+    save.last_save_at = now_ms();
+    let path = save_path();
+    let _ = write_save_file(&path, save);
+}
+
+fn write_save_file(path: &std::path::Path, save: &SaveData) -> Result<(), ()> {
+    let json = serde_json::to_string(save).map_err(|_| ())?;
+    // Atomic-ish replace: write temp then rename.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|_| ())?;
+    fs::rename(&tmp, path).or_else(|_| {
+        fs::write(path, fs::read(&tmp).unwrap_or_default()).map_err(|_| ())?;
+        let _ = fs::remove_file(&tmp);
+        Ok(())
+    })
 }
 
 pub fn can_buy(save: &SaveData, id: UpgradeId) -> bool {
@@ -176,5 +213,14 @@ mod tests {
         assert!(!can_buy(&save, UpgradeId::AutoAccuracy));
         assert!(!can_buy(&save, UpgradeId::AutoPlaylist));
         assert!(!can_buy_auto(&save, UpgradeId::PpPerHit));
+    }
+
+    #[test]
+    fn compact_roundtrip() {
+        let mut save = default_save();
+        save.pp = 123.0;
+        let json = serde_json::to_string(&save).unwrap();
+        let back: SaveData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.pp, 123.0);
     }
 }

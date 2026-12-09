@@ -32,6 +32,7 @@ pub struct SequencerState {
     pub last_y: f32,
     pub last_angle: f32,
     pub combo_color: usize,
+    pub combo_serial: u32,
 }
 
 impl Default for SequencerState {
@@ -42,6 +43,7 @@ impl Default for SequencerState {
             last_y: PLAYFIELD_H * 0.5,
             last_angle: 0.0,
             combo_color: 0,
+            combo_serial: 0,
         }
     }
 }
@@ -156,6 +158,7 @@ fn place_notes(
             state.last_x = x;
             state.last_y = y;
             state.combo_color = (state.combo_color + 1) % 5;
+            state.combo_serial = 0;
             vec![(x, y)]
         }
         PatternKind::Burst | PatternKind::Triple => {
@@ -192,6 +195,7 @@ fn place_notes(
                 state.last_y = y;
             }
             state.combo_color = (state.combo_color + 1) % 5;
+            state.combo_serial = 0;
             out
         }
         PatternKind::Stream => place_stream(offsets.len(), pad, diam, false, state, rng),
@@ -207,6 +211,7 @@ fn place_notes(
             state.last_x = jx;
             state.last_y = jy;
             state.combo_color = (state.combo_color + 1) % 5;
+            state.combo_serial = 0;
             let mut out = vec![(jx, jy)];
             let rest = place_stream(offsets.len().saturating_sub(1), pad, diam, true, state, rng);
             out.extend(rest);
@@ -241,6 +246,7 @@ fn place_stream(
         state.last_x = x;
         state.last_y = y;
         state.combo_color = (state.combo_color + 1) % 5;
+        state.combo_serial = 0;
     }
 
     let mut out = Vec::with_capacity(n);
@@ -274,7 +280,7 @@ fn place_stream(
 }
 
 pub fn schedule_next_pattern(
-    out: &mut Vec<ScheduledNote>,
+    out: &mut std::collections::VecDeque<ScheduledNote>,
     state: &mut SequencerState,
     now: f64,
     bpm: f64,
@@ -293,7 +299,7 @@ pub fn schedule_next_pattern(
 
     for (i, off) in offsets.iter().enumerate() {
         let (x, y) = positions[i];
-        out.push(ScheduledNote {
+        out.push_back(ScheduledNote {
             hit_at: grid + off * beat,
             x,
             y,

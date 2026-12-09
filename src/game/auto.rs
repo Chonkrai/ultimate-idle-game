@@ -1,72 +1,13 @@
 use rand::Rng;
 
-use super::balance::upgrade_cost;
-use super::types::{AutoUpgrades, Judgment, UpgradeDef};
+use super::economy::{
+    AUTO_OVER_CAP_ACC_PENALTY, AUTO_OVER_CAP_MISS_PER_STAR, upgrade_cost,
+};
+use super::types::{AutoUpgrades, Judgment};
 
-pub const AUTO_UPGRADES: [UpgradeDef; 5] = [
-    UpgradeDef {
-        id: super::types::UpgradeId::AutoAccuracy,
-        name: "Auto Accuracy",
-        description: "Tighter timing → more 300s",
-        base_cost: 400.0,
-        cost_growth: 1.55,
-        max_level: 20,
-        effect_per_level: 0.04,
-    },
-    UpgradeDef {
-        id: super::types::UpgradeId::AutoReliability,
-        name: "Auto Reliability",
-        description: "Lower miss chance",
-        base_cost: 500.0,
-        cost_growth: 1.6,
-        max_level: 20,
-        effect_per_level: 0.035,
-    },
-    UpgradeDef {
-        id: super::types::UpgradeId::AutoAim,
-        name: "Auto Aim",
-        description: "Smoother, more precise cursor",
-        base_cost: 450.0,
-        cost_growth: 1.55,
-        max_level: 20,
-        effect_per_level: 0.05,
-    },
-    UpgradeDef {
-        id: super::types::UpgradeId::AutoDiffCap,
-        name: "Auto Diff Cap",
-        description: "+0.35★ Auto can handle",
-        base_cost: 800.0,
-        cost_growth: 1.7,
-        max_level: 25,
-        effect_per_level: 0.35,
-    },
-    UpgradeDef {
-        id: super::types::UpgradeId::AutoPlaylist,
-        name: "Auto Playlist",
-        description: "+1 map in Auto queue",
-        base_cost: 1_200.0,
-        cost_growth: 1.85,
-        max_level: 10,
-        effect_per_level: 1.0,
-    },
-];
-
-pub fn auto_upgrade_def(id: super::types::UpgradeId) -> Option<&'static UpgradeDef> {
-    AUTO_UPGRADES.iter().find(|u| u.id == id)
-}
-
-pub fn auto_upgrade_cost(id: super::types::UpgradeId, level: u32) -> f64 {
-    let def = auto_upgrade_def(id).expect("auto upgrade");
-    (def.base_cost * def.cost_growth.powi(level as i32)).floor()
-}
-
-pub fn auto_star_cap(u: &AutoUpgrades) -> f64 {
-    1.5 + u.difficulty_cap as f64 * 0.35
-}
-
-pub fn auto_playlist_slots(u: &AutoUpgrades) -> usize {
-    1 + u.playlist as usize
-}
+pub use super::economy::{
+    AUTO_UPGRADES, auto_pp_mult, auto_star_cap, auto_upgrade_cost, auto_upgrade_def,
+};
 
 /// Live Auto performance snapshot for the UI.
 #[derive(Clone, Debug, Default)]
@@ -113,19 +54,20 @@ impl AutoLiveStats {
     }
 }
 
+pub fn auto_playlist_slots(u: &AutoUpgrades) -> usize {
+    1 + u.playlist as usize
+}
+
 /// Decide Auto judgment given upgrades and whether the map is over its star cap.
-pub fn auto_roll_judgment(
-    u: &AutoUpgrades,
-    map_stars: f64,
-    rng: &mut impl Rng,
-) -> Judgment {
+pub fn auto_roll_judgment(u: &AutoUpgrades, map_stars: f64, rng: &mut impl Rng) -> Judgment {
     let cap = auto_star_cap(u);
     let over = (map_stars - cap).max(0.0);
-    let miss_chance = (0.28 - u.reliability as f64 * 0.035 + over * 0.12).clamp(0.02, 0.75);
+    let miss_chance =
+        (0.30 - u.reliability as f64 * 0.035 + over * AUTO_OVER_CAP_MISS_PER_STAR).clamp(0.03, 0.88);
     if rng.gen::<f64>() < miss_chance {
         return Judgment::Miss;
     }
-    let acc = (0.35 + u.accuracy as f64 * 0.04 - over * 0.08).clamp(0.05, 0.92);
+    let acc = (0.32 + u.accuracy as f64 * 0.04 - over * AUTO_OVER_CAP_ACC_PENALTY).clamp(0.04, 0.9);
     let roll = rng.gen::<f64>();
     if roll < acc {
         Judgment::Perfect
@@ -141,12 +83,46 @@ pub fn auto_aim_lerp(u: &AutoUpgrades) -> f32 {
     (0.12 + u.aim as f32 * 0.05).clamp(0.08, 0.95)
 }
 
-pub fn auto_pp_mult(u: &AutoUpgrades) -> f64 {
-    // Always below a solid human SS on the same map.
-    (0.35 + u.accuracy as f64 * 0.015 + u.reliability as f64 * 0.01).min(0.72)
-}
-
 #[allow(dead_code)]
 pub fn legacy_auto_cost_compat(level: u32) -> f64 {
     upgrade_cost(super::types::UpgradeId::Auto, level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::economy;
+
+    #[test]
+    fn over_cap_maps_miss_more() {
+        let weak = AutoUpgrades::default();
+        let mut rng = rand::thread_rng();
+        let mut misses_easy = 0;
+        let mut misses_hard = 0;
+        for _ in 0..400 {
+            if auto_roll_judgment(&weak, 1.2, &mut rng) == Judgment::Miss {
+                misses_easy += 1;
+            }
+            if auto_roll_judgment(&weak, 7.0, &mut rng) == Judgment::Miss {
+                misses_hard += 1;
+            }
+        }
+        assert!(
+            misses_hard > misses_easy * 2,
+            "hard misses {misses_hard} vs easy {misses_easy}"
+        );
+    }
+
+    #[test]
+    fn caps_come_from_economy() {
+        let u = AutoUpgrades {
+            difficulty_cap: 5,
+            accuracy: 10,
+            reliability: 10,
+            ..Default::default()
+        };
+        assert!((auto_star_cap(&u) - economy::auto_star_cap(&u)).abs() < 1e-12);
+        assert!(auto_pp_mult(&u) <= economy::AUTO_PP_CAP + 1e-9);
+        assert_eq!(AUTO_UPGRADES.len(), 5);
+    }
 }

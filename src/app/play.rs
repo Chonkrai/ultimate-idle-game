@@ -6,17 +6,20 @@ use crate::game::balance::{approach_rate, current_bpm, PLAYFIELD_H, PLAYFIELD_W}
 use crate::game::engine::PlayMode;
 use crate::map_clock::MapClock;
 use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED};
-use crate::ui::widgets::{danger_button, ghost_button};
+use crate::ui::widgets::{danger_button, ghost_button, primary_button};
 
-use super::util::{format_score_digits, load_background_texture};
+use super::util::format_score_digits;
 use super::{HubTab, OsuIdleApp, Screen};
 
 impl OsuIdleApp {
-    pub(crate) fn set_paused(&mut self, paused: bool) {
+    pub(crate) fn set_paused(&mut self, paused: bool, wall_now: f64) {
         if self.paused == paused {
             return;
         }
         self.paused = paused;
+        if let Some(clock) = self.map_clock.as_mut() {
+            clock.set_paused(paused, wall_now);
+        }
         if paused {
             self.music.pause();
         } else {
@@ -27,6 +30,8 @@ impl OsuIdleApp {
                     .as_ref()
                     .map(|c| c.last_now_ms())
                     .unwrap_or_else(|| self.music.position_ms());
+            } else {
+                self.last_time = wall_now;
             }
         }
     }
@@ -36,15 +41,16 @@ impl OsuIdleApp {
             .frame(egui::Frame::new().fill(BG_DEEP))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
-                self.game.set_playfield_layout(full);
+                // Allocate first, then lay out from the painter's actual rect so origin/scale
+                // match the clip space (avoids oversized sprites from mismatched coords).
+                let (response, painter) = ui.allocate_painter(full.size(), Sense::click_and_drag());
+                self.game.set_playfield_layout(response.rect);
                 let pw = PLAYFIELD_W * self.game.scale;
                 let ph = PLAYFIELD_H * self.game.scale;
                 let play = Rect::from_min_size(
                     Pos2::new(self.game.origin.0, self.game.origin.1),
                     Vec2::new(pw, ph),
                 );
-
-                let (response, painter) = ui.allocate_painter(full.size(), Sense::click_and_drag());
 
                 if let Some(tex) = &self.bg_texture {
                     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -80,45 +86,17 @@ impl OsuIdleApp {
                 );
 
                 if !self.paused {
-                    if let Some(pos) = response.hover_pos() {
-                        if play.contains(pos) {
-                            let (ox, oy) = self.game.to_osu(pos);
-                            self.game.cursor_x = ox;
-                            self.game.cursor_y = oy;
-                            self.game.cursor_in_field = true;
-                        } else {
-                            self.game.cursor_in_field = false;
-                        }
+                    // Raw pointer → osu! coords anywhere in the window (no smoothing).
+                    // OS cursor is hidden for the whole viewport; skin cursor always follows.
+                    if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+                        let (ox, oy) = self.game.to_osu(pos);
+                        self.game.cursor_x = ox;
+                        self.game.cursor_y = oy;
+                        self.game.cursor_in_field = play.contains(pos);
                     }
-
-                    if !self.game.save.auto_enabled {
-                        if response.clicked() {
-                            if let Some(pos) = response.interact_pointer_pos() {
-                                let (ox, oy) = self.game.to_osu(pos);
-                                self.game.cursor_x = ox;
-                                self.game.cursor_y = oy;
-                            }
-                            self.game.key_pressed = true;
-                            self.game.try_hit(now);
-                        }
-                        if response.drag_stopped() || ctx.input(|i| i.pointer.any_released()) {
-                            self.game.key_pressed = false;
-                        }
-
-                        let pressed_hit = ctx.input(|i| {
-                            i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::X)
-                        });
-                        let released_hit = ctx.input(|i| {
-                            i.key_released(egui::Key::Z) || i.key_released(egui::Key::X)
-                        });
-                        if pressed_hit {
-                            self.game.key_pressed = true;
-                            self.game.try_hit(now);
-                        }
-                        if released_hit {
-                            self.game.key_pressed = false;
-                        }
-                    }
+                    // Key / click hits are handled in App::update via poll_hit_input
+                    // (high-res Instant → map clock) before the simulation step.
+                    let _ = response;
                 }
 
                 self.draw_playfield(&painter, play, now);
@@ -135,7 +113,8 @@ impl OsuIdleApp {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let pause_label = if self.paused { "Resume" } else { "Pause" };
                         if ghost_button(ui, pause_label).clicked() {
-                            self.set_paused(!self.paused);
+                            let wall = ctx.input(|i| i.time) * 1000.0;
+                            self.set_paused(!self.paused, wall);
                         }
                         if danger_button(ui, "Exit").clicked() {
                             self.return_to_hub(now);
@@ -150,6 +129,40 @@ impl OsuIdleApp {
                     });
                 });
             });
+
+        // Centered pause menu: Esc resumes; Quit returns to hub.
+        if self.paused {
+            egui::Area::new(egui::Id::new("pause_menu"))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    theme::glass_frame().show(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Paused")
+                                    .strong()
+                                    .size(22.0)
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                            ui.label(
+                                RichText::new("Esc — resume")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            ui.add_space(10.0);
+                            if primary_button(ui, "Resume").clicked() {
+                                let wall = ctx.input(|i| i.time) * 1000.0;
+                                self.set_paused(false, wall);
+                            }
+                            ui.add_space(6.0);
+                            if danger_button(ui, "Quit to Hub").clicked() {
+                                self.return_to_hub(now);
+                            }
+                        });
+                    });
+                });
+        }
     }
 
     pub(crate) fn draw_play_hud_overlay(&self, painter: &egui::Painter, play: Rect, now: f64) {
@@ -187,21 +200,22 @@ impl OsuIdleApp {
             )
         };
 
+        let scale = self.game.scale.max(0.8);
         painter.text(
             Pos2::new(play.max.x - pad, play.min.y + pad),
             egui::Align2::RIGHT_TOP,
             &score,
-            egui::FontId::monospace(28.0 * self.game.scale.max(0.8)),
+            egui::FontId::monospace(theme::FONT_HUD_SCORE * scale),
             Color32::from_rgb(245, 248, 255),
         );
         painter.text(
             Pos2::new(
                 play.max.x - pad,
-                play.min.y + pad + 32.0 * self.game.scale.max(0.8),
+                play.min.y + pad + (theme::FONT_HUD_SCORE + 4.0) * scale,
             ),
             egui::Align2::RIGHT_TOP,
             &acc,
-            egui::FontId::proportional(16.0 * self.game.scale.max(0.8)),
+            egui::FontId::proportional(theme::FONT_HUD_ACC * scale),
             Color32::from_rgb(186, 198, 220),
         );
 
@@ -210,7 +224,7 @@ impl OsuIdleApp {
                 Pos2::new(play.min.x + pad, play.max.y - pad),
                 egui::Align2::LEFT_BOTTOM,
                 format!("{combo}x"),
-                egui::FontId::proportional(36.0 * self.game.scale.max(0.8)),
+                egui::FontId::proportional(theme::FONT_HUD_COMBO * scale),
                 Color32::from_rgb(255, 255, 255),
             );
         }
@@ -234,10 +248,13 @@ impl OsuIdleApp {
             painter.rect_filled(filled, 3.0, ACCENT);
         }
         painter.text(
-            Pos2::new(play.max.x - pad, play.max.y - pad - 18.0 * self.game.scale.max(0.8)),
+            Pos2::new(
+                play.max.x - pad,
+                play.max.y - pad - (theme::FONT_HUD_META + 4.0) * scale,
+            ),
             egui::Align2::RIGHT_BOTTOM,
             &progress_label,
-            egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+            egui::FontId::proportional(theme::FONT_HUD_META * scale),
             MUTED,
         );
 
@@ -252,7 +269,7 @@ impl OsuIdleApp {
                     session.map.version,
                     session.map.star_rating
                 ),
-                egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+                egui::FontId::proportional(theme::FONT_HUD_META * scale),
                 MUTED,
             );
         } else {
@@ -263,16 +280,18 @@ impl OsuIdleApp {
                     "Endless  ·  AR {:.2}",
                     approach_rate(self.game.save.upgrades.approach_rate)
                 ),
-                egui::FontId::proportional(13.0 * self.game.scale.max(0.8)),
+                egui::FontId::proportional(theme::FONT_HUD_META * scale),
                 MUTED,
             );
         }
     }
 
     pub(crate) fn play_map(&mut self, ctx: &egui::Context, map: Beatmap) {
+        // Decode BG off the UI thread — avoids multi‑MB JPEG hitch on map start.
         self.bg_texture = None;
+        self.bg_load_rx = None;
         if let Some(path) = map.background_path() {
-            self.bg_texture = load_background_texture(ctx, &path);
+            self.start_background_load(path);
         }
         // Stop any previous track; audio starts after AudioLeadIn via map_clock.
         self.music.stop();
@@ -295,14 +314,17 @@ impl OsuIdleApp {
                 match self.music.play_file(&map.audio_path()) {
                     Ok(()) => {
                         if let Some(c) = self.map_clock.as_mut() {
-                            c.mark_audio_started();
+                            // Re-read wall after play_file (may have blocked on decode).
+                            let after = ctx.input(|i| i.time) * 1000.0;
+                            c.mark_audio_started(after);
                         }
                         self.last_time = 0.0;
                     }
                     Err(e) => {
                         self.status = format!("Audio: {e}");
                         if let Some(c) = self.map_clock.as_mut() {
-                            c.mark_audio_started();
+                            let after = ctx.input(|i| i.time) * 1000.0;
+                            c.mark_audio_started(after);
                         }
                         self.last_time = 0.0;
                     }
@@ -315,6 +337,7 @@ impl OsuIdleApp {
         self.music.stop();
         self.map_clock = None;
         self.bg_texture = None;
+        self.bg_load_rx = None;
         self.retry_map = None;
         self.game.stop_map_to_endless(now);
         self.last_time = now;
@@ -326,6 +349,7 @@ impl OsuIdleApp {
         self.music.stop();
         self.map_clock = None;
         self.bg_texture = None;
+        self.bg_load_rx = None;
         self.game.stop_map_to_endless(now);
         self.paused = false;
         self.screen = Screen::Hub;

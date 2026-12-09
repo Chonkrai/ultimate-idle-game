@@ -2,8 +2,11 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// Parsed osu! difficulty. Sliders/spinners are converted to circles for v1
-/// (heads / spinner center). Keep `kind` so we can upgrade later.
+/// Parsed osu! difficulty.
+///
+/// Hit object list mirrors the `.osu` file. Slider tails / spinner placeholders may
+/// exist for star calc, but **map play** only spawns Circles + SliderHeads (no
+/// synthetic extras mixed into gameplay).
 #[derive(Clone, Debug)]
 #[allow(dead_code)] // Several parsed fields reserved for future slider/HP UI.
 pub struct Beatmap {
@@ -69,20 +72,29 @@ pub enum ParseError {
 }
 
 impl Beatmap {
-    pub fn display_title(&self) -> String {
+    pub fn display_title_str(&self) -> &str {
         if !self.title_unicode.is_empty() {
-            self.title_unicode.clone()
+            &self.title_unicode
         } else {
-            self.title.clone()
+            &self.title
         }
     }
 
-    pub fn display_artist(&self) -> String {
+    pub fn display_artist_str(&self) -> &str {
         if !self.artist_unicode.is_empty() {
-            self.artist_unicode.clone()
+            &self.artist_unicode
         } else {
-            self.artist.clone()
+            &self.artist
         }
+    }
+
+    pub fn display_title(&self) -> String {
+        self.display_title_str().to_string()
+    }
+
+    #[allow(dead_code)] // String form kept for call sites that need ownership.
+    pub fn display_artist(&self) -> String {
+        self.display_artist_str().to_string()
     }
 
     pub fn key(&self) -> String {
@@ -400,5 +412,26 @@ SliderMultiplier:1.4
         assert!(map.hit_objects.iter().any(|h| h.kind == HitObjectKind::SliderHead));
         assert!(map.hit_objects.iter().any(|h| h.kind == HitObjectKind::Spinner));
         assert!(map.star_rating > 0.0);
+    }
+
+    #[test]
+    fn sample_map_playable_objects_are_circle_and_slider_head_only() {
+        let map = parse_osu_str(SAMPLE, Path::new("test.osu")).unwrap();
+        let playable: Vec<_> = map
+            .hit_objects
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.kind,
+                    HitObjectKind::Circle | HitObjectKind::SliderHead
+                )
+            })
+            .collect();
+        // 1 circle + 1 slider head from SAMPLE (tail + spinner excluded from play).
+        assert_eq!(playable.len(), 2);
+        assert!(map
+            .hit_objects
+            .iter()
+            .any(|h| h.kind == HitObjectKind::SliderTail));
     }
 }
