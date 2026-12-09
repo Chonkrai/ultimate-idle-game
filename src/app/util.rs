@@ -30,14 +30,30 @@ pub(crate) fn upgrade_effect_blurb(id: UpgradeId, level: u32) -> String {
     format!("Lv {level}")
 }
 
-pub(crate) fn load_background_texture(ctx: &egui::Context, path: &std::path::Path) -> Option<TextureHandle> {
+/// Longest edge cap for map backgrounds uploaded to GPU (avoids multi‑MB decode hitch + VRAM).
+const MAX_BG_EDGE: u32 = 1600;
+
+/// Decode + downscale on a worker; returns None if the file cannot be opened.
+pub(crate) fn decode_background_image(path: &std::path::Path) -> Option<ColorImage> {
     let img = image::open(path).ok()?.into_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    if size[0] == 0 || size[1] == 0 {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
         return None;
     }
-    let color = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-    Some(ctx.load_texture("map_bg", color, TextureOptions::LINEAR))
+    let img = if w.max(h) > MAX_BG_EDGE {
+        image::imageops::thumbnail(&img, MAX_BG_EDGE, MAX_BG_EDGE)
+    } else {
+        img
+    };
+    let size = [img.width() as usize, img.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+pub(crate) fn upload_background_texture(
+    ctx: &egui::Context,
+    image: ColorImage,
+) -> TextureHandle {
+    ctx.load_texture("map_bg", image, TextureOptions::LINEAR)
 }
 
 pub(crate) fn format_length(ms: f64) -> String {
@@ -50,6 +66,21 @@ pub(crate) fn format_length(ms: f64) -> String {
 pub(crate) fn format_score_digits(pp: f64) -> String {
     let n = pp.floor().max(0.0) as u64;
     format!("{n:08}")
+}
+
+/// Format a combo number into a stack buffer (no heap alloc for typical values).
+pub(crate) fn format_u32_into(mut n: u32, buf: &mut [u8; 11]) -> &str {
+    if n == 0 {
+        buf[0] = b'0';
+        return std::str::from_utf8(&buf[..1]).unwrap_or("0");
+    }
+    let mut i = buf.len();
+    while n > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
 pub(crate) fn grade_color(g: Grade) -> Color32 {

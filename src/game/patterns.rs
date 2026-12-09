@@ -280,7 +280,7 @@ fn place_stream(
 }
 
 pub fn schedule_next_pattern(
-    out: &mut Vec<ScheduledNote>,
+    out: &mut std::collections::VecDeque<ScheduledNote>,
     state: &mut SequencerState,
     now: f64,
     bpm: f64,
@@ -299,7 +299,7 @@ pub fn schedule_next_pattern(
 
     for (i, off) in offsets.iter().enumerate() {
         let (x, y) = positions[i];
-        out.push(ScheduledNote {
+        out.push_back(ScheduledNote {
             hit_at: grid + off * beat,
             x,
             y,

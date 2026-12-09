@@ -19,7 +19,7 @@ use super::balance::{
 use super::patterns::{schedule_next_pattern, ScheduledNote, SequencerState};
 use super::save::{
     buy_auto_upgrade, buy_upgrade, can_buy, can_buy_auto, can_prestige, compute_offline,
-    do_prestige, load_save, persist_save,
+    do_prestige, load_save, persist_save, persist_save_blocking,
 };
 use super::stacking::restack_active;
 use super::types::{
@@ -70,7 +70,7 @@ pub struct Game {
     pub cursor_y: f32,
     pub cursor_in_field: bool,
     pub key_pressed: bool,
-    pub cursor_trail: Vec<(f32, f32, f64)>,
+    pub cursor_trail: std::collections::VecDeque<(f32, f32, f64)>,
     pub pending_offline: Option<OfflineSummary>,
     pub scale: f32,
     pub origin: (f32, f32),
@@ -79,7 +79,7 @@ pub struct Game {
     pub pending_results: Option<MapResults>,
     pub relax_enabled: bool,
     pub auto_live: AutoLiveStats,
-    note_queue: Vec<ScheduledNote>,
+    note_queue: std::collections::VecDeque<ScheduledNote>,
     seq: SequencerState,
     next_id: u64,
     idle_acc: f64,
@@ -159,7 +159,7 @@ impl Game {
             cursor_y: PLAYFIELD_H * 0.5,
             cursor_in_field: false,
             key_pressed: false,
-            cursor_trail: Vec::new(),
+            cursor_trail: std::collections::VecDeque::new(),
             pending_offline: pending,
             scale: 1.0,
             origin: (0.0, 0.0),
@@ -168,7 +168,7 @@ impl Game {
             pending_results: None,
             relax_enabled: prefer_relax,
             auto_live: AutoLiveStats::default(),
-            note_queue: Vec::new(),
+            note_queue: std::collections::VecDeque::new(),
             seq: SequencerState::default(),
             next_id: 1,
             idle_acc: 0.0,
@@ -416,9 +416,9 @@ impl Game {
         }
         self.last_trail = now;
         self.cursor_trail
-            .push((self.cursor_x, self.cursor_y, now));
-        if self.cursor_trail.len() > 24 {
-            self.cursor_trail.remove(0);
+            .push_back((self.cursor_x, self.cursor_y, now));
+        while self.cursor_trail.len() > 24 {
+            self.cursor_trail.pop_front();
         }
     }
 
@@ -453,7 +453,7 @@ impl Game {
             && self.active_count() < MAX_ACTIVE_CIRCLES
             && self.note_queue[0].hit_at - ap <= now
         {
-            let note = self.note_queue.remove(0);
+            let note = self.note_queue.pop_front().expect("queue non-empty");
             if note.hit_at + windows.miss < now {
                 continue;
             }
@@ -982,6 +982,11 @@ impl Game {
 
     pub fn persist(&mut self) {
         persist_save(&mut self.save);
+    }
+
+    /// Blocking disk write — use on process exit only.
+    pub fn persist_blocking(&mut self) {
+        persist_save_blocking(&mut self.save);
     }
 
     pub fn try_buy(&mut self, id: UpgradeId) -> bool {

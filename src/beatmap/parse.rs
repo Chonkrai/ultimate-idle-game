@@ -72,20 +72,29 @@ pub enum ParseError {
 }
 
 impl Beatmap {
-    pub fn display_title(&self) -> String {
+    pub fn display_title_str(&self) -> &str {
         if !self.title_unicode.is_empty() {
-            self.title_unicode.clone()
+            &self.title_unicode
         } else {
-            self.title.clone()
+            &self.title
         }
     }
 
-    pub fn display_artist(&self) -> String {
+    pub fn display_artist_str(&self) -> &str {
         if !self.artist_unicode.is_empty() {
-            self.artist_unicode.clone()
+            &self.artist_unicode
         } else {
-            self.artist.clone()
+            &self.artist
         }
+    }
+
+    pub fn display_title(&self) -> String {
+        self.display_title_str().to_string()
+    }
+
+    #[allow(dead_code)] // String form kept for call sites that need ownership.
+    pub fn display_artist(&self) -> String {
+        self.display_artist_str().to_string()
     }
 
     pub fn key(&self) -> String {

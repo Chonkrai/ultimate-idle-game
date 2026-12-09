@@ -10,6 +10,10 @@ pub struct BeatmapEntry {
     /// Import origin (library bookkeeping; UI may ignore).
     #[allow(dead_code)]
     pub source: MapSource,
+    /// Cached map key — avoids `format!` every hub row/frame.
+    pub key: String,
+    /// Lowercased search blob built once at insert — hub filter is O(entries) string contains only.
+    pub search_hay: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +59,11 @@ pub struct MapLibrary {
     pub filter: String,
     pub sort: LibrarySort,
     pub status: String,
+    /// Bumped on rescan / sort so filtered index cache invalidates.
+    revision: u64,
+    cached_filter: String,
+    cached_revision: u64,
+    cached_indices: Vec<usize>,
 }
 
 impl MapLibrary {
@@ -68,6 +77,10 @@ impl MapLibrary {
             filter: String::new(),
             sort: LibrarySort::default(),
             status: String::new(),
+            revision: 0,
+            cached_filter: String::new(),
+            cached_revision: u64::MAX,
+            cached_indices: Vec::new(),
         };
         lib.rescan();
         lib
@@ -77,6 +90,7 @@ impl MapLibrary {
         if self.sort != sort {
             self.sort = sort;
             self.sort_entries();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -90,10 +104,7 @@ impl MapLibrary {
         ] {
             if let Ok(maps) = scan_folder_for_maps(&dir) {
                 for map in maps {
-                    self.entries.push(BeatmapEntry {
-                        map,
-                        source: source.clone(),
-                    });
+                    self.entries.push(BeatmapEntry::from_map(map, source.clone()));
                 }
             }
         }
@@ -104,16 +115,35 @@ impl MapLibrary {
             if path.is_dir() {
                 if let Ok(maps) = scan_folder_for_maps(&path) {
                     for map in maps {
-                        self.entries.push(BeatmapEntry {
-                            map,
-                            source: MapSource::SongsFolder,
-                        });
+                        self.entries.push(BeatmapEntry::from_map(map, MapSource::SongsFolder));
                     }
                 }
             }
         }
         self.sort_entries();
+        self.revision = self.revision.wrapping_add(1);
         self.status = format!("{} difficulties in library", self.entries.len());
+    }
+
+    /// Cached filtered indices for the hub list. Rebuilds only when filter/library revision changes.
+    pub fn filtered_indices(&mut self) -> &[usize] {
+        if self.cached_revision == self.revision && self.cached_filter == self.filter {
+            return &self.cached_indices;
+        }
+        let q = self.filter.trim().to_lowercase();
+        self.cached_indices.clear();
+        if q.is_empty() {
+            self.cached_indices.extend(0..self.entries.len());
+        } else {
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.search_hay.contains(&q) {
+                    self.cached_indices.push(i);
+                }
+            }
+        }
+        self.cached_filter = self.filter.clone();
+        self.cached_revision = self.revision;
+        &self.cached_indices
     }
 
     fn sort_entries(&mut self) {
@@ -190,18 +220,39 @@ impl MapLibrary {
     }
 }
 
+impl BeatmapEntry {
+    fn from_map(map: Beatmap, source: MapSource) -> Self {
+        let key = map.key();
+        let search_hay = format!(
+            "{} {} {} {} {:.2}",
+            map.display_artist_str(),
+            map.display_title_str(),
+            map.creator,
+            map.version,
+            map.star_rating
+        )
+        .to_lowercase();
+        Self {
+            map,
+            source,
+            key,
+            search_hay,
+        }
+    }
+}
+
 fn artist_cmp(a: &BeatmapEntry, b: &BeatmapEntry) -> std::cmp::Ordering {
     a.map
-        .display_artist()
+        .display_artist_str()
         .to_lowercase()
-        .cmp(&b.map.display_artist().to_lowercase())
+        .cmp(&b.map.display_artist_str().to_lowercase())
 }
 
 fn title_cmp(a: &BeatmapEntry, b: &BeatmapEntry) -> std::cmp::Ordering {
     a.map
-        .display_title()
+        .display_title_str()
         .to_lowercase()
-        .cmp(&b.map.display_title().to_lowercase())
+        .cmp(&b.map.display_title_str().to_lowercase())
 }
 
 pub fn maps_root() -> PathBuf {

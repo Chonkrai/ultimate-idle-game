@@ -8,7 +8,7 @@ use crate::map_clock::MapClock;
 use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED};
 use crate::ui::widgets::{danger_button, ghost_button, primary_button};
 
-use super::util::{format_score_digits, load_background_texture};
+use super::util::format_score_digits;
 use super::{HubTab, OsuIdleApp, Screen};
 
 impl OsuIdleApp {
@@ -287,9 +287,11 @@ impl OsuIdleApp {
     }
 
     pub(crate) fn play_map(&mut self, ctx: &egui::Context, map: Beatmap) {
+        // Decode BG off the UI thread — avoids multi‑MB JPEG hitch on map start.
         self.bg_texture = None;
+        self.bg_load_rx = None;
         if let Some(path) = map.background_path() {
-            self.bg_texture = load_background_texture(ctx, &path);
+            self.start_background_load(path);
         }
         // Stop any previous track; audio starts after AudioLeadIn via map_clock.
         self.music.stop();
@@ -335,6 +337,7 @@ impl OsuIdleApp {
         self.music.stop();
         self.map_clock = None;
         self.bg_texture = None;
+        self.bg_load_rx = None;
         self.retry_map = None;
         self.game.stop_map_to_endless(now);
         self.last_time = now;
@@ -346,6 +349,7 @@ impl OsuIdleApp {
         self.music.stop();
         self.map_clock = None;
         self.bg_texture = None;
+        self.bg_load_rx = None;
         self.game.stop_map_to_endless(now);
         self.paused = false;
         self.screen = Screen::Hub;

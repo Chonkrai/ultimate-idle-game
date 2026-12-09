@@ -254,33 +254,15 @@ impl OsuIdleApp {
                 ui.set_width(ui.available_width() * 0.58);
                 section_title(ui, "Library");
 
-                let q = self.library.filter.trim().to_lowercase();
-                let indices: Vec<usize> = self
-                    .library
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| {
-                        if q.is_empty() {
-                            return true;
-                        }
-                        let hay = format!(
-                            "{} {} {} {} {}",
-                            e.map.display_artist(),
-                            e.map.display_title(),
-                            e.map.creator,
-                            e.map.version,
-                            e.map.star_rating
-                        )
-                        .to_lowercase();
-                        hay.contains(&q)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
+                let indices = self.library.filtered_indices().to_vec();
 
-                let arrow_up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                let arrow_down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let (arrow_up, arrow_down, enter) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::Enter),
+                    )
+                });
                 if !indices.is_empty() {
                     let cur_pos = self
                         .selected_local
@@ -293,11 +275,12 @@ impl OsuIdleApp {
                         self.selected_local = Some(indices[next]);
                     } else if enter {
                         if let Some(pos) = cur_pos {
-                            let entry = &self.library.entries[indices[pos]];
-                            let key = entry.map.key();
-                            let gate = self.game.map_gate_info(&key, entry.map.star_rating);
+                            let idx = indices[pos];
+                            let entry = &self.library.entries[idx];
+                            let gate = self.game.map_gate_info(&entry.key, entry.map.star_rating);
                             if gate.unlocked {
-                                self.play_map(ctx, entry.map.clone());
+                                let map = entry.map.clone();
+                                self.play_map(ctx, map);
                             }
                         }
                     }
@@ -318,12 +301,30 @@ impl OsuIdleApp {
                     .show_rows(ui, ROW_HEIGHT, indices.len(), |ui, row_range| {
                         for row in row_range {
                             let idx = indices[row];
-                            // Clone only visible rows (virtualized); avoids borrowing library across UI mut.
-                            let map = self.library.entries[idx].map.clone();
+                            // Pull display fields without cloning the full Beatmap (hit objects).
+                            let (
+                                artist,
+                                title,
+                                version,
+                                creator,
+                                stars,
+                                length_ms,
+                                key,
+                            ) = {
+                                let e = &self.library.entries[idx];
+                                (
+                                    e.map.display_artist_str().to_string(),
+                                    e.map.display_title_str().to_string(),
+                                    e.map.version.clone(),
+                                    e.map.creator.clone(),
+                                    e.map.star_rating,
+                                    e.map.length_ms,
+                                    e.key.clone(),
+                                )
+                            };
                             let selected = self.selected_local == Some(idx);
-                            let key = map.key();
-                            let gate = self.game.map_gate_info(&key, map.star_rating);
-                            let len = format_length(map.length_ms);
+                            let gate = self.game.map_gate_info(&key, stars);
+                            let len = format_length(length_ms);
 
                             let frame = if selected {
                                 theme::glass_frame_selected()
@@ -335,22 +336,14 @@ impl OsuIdleApp {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} — {}",
-                                                    map.display_artist(),
-                                                    map.display_title()
-                                                ))
+                                                RichText::new(format!("{artist} — {title}"))
                                                 .size(theme::FONT_BODY)
                                                 .strong()
                                                 .color(if selected { TEXT } else { TEXT_DIM }),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "[{}]  ·  mapped by {}  ·  {:.2}★  ·  {}",
-                                                    map.version,
-                                                    map.creator,
-                                                    map.star_rating,
-                                                    len
+                                                    "[{version}]  ·  mapped by {creator}  ·  {stars:.2}★  ·  {len}"
                                                 ))
                                                 .size(theme::FONT_CAPTION)
                                                 .color(MUTED),
@@ -373,7 +366,9 @@ impl OsuIdleApp {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 if gate.unlocked {
                                                     if primary_button(ui, "Play").clicked() {
-                                                        self.play_map(ctx, map.clone());
+                                                        let map =
+                                                            self.library.entries[idx].map.clone();
+                                                        self.play_map(ctx, map);
                                                     }
                                                 } else {
                                                     let can = self.game.save.pp >= gate.unlock_cost;
@@ -389,12 +384,10 @@ impl OsuIdleApp {
                                                         {
                                                             if self.game.try_unlock_map(
                                                                 &key,
-                                                                map.star_rating,
+                                                                stars,
                                                             ) {
-                                                                self.status = format!(
-                                                                    "Unlocked {}",
-                                                                    map.display_title()
-                                                                );
+                                                                self.status =
+                                                                    format!("Unlocked {title}");
                                                             } else {
                                                                 self.status =
                                                                     "Not enough PP to unlock"
@@ -821,6 +814,7 @@ impl OsuIdleApp {
                         self.game.try_prestige();
                         self.music.stop();
                         self.bg_texture = None;
+                        self.bg_load_rx = None;
                         self.retry_map = None;
                         self.game.start_sequencer(now);
                         self.paused = false;

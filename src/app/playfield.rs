@@ -7,7 +7,7 @@ use crate::game::balance::{
 };
 use crate::skin::SkinTextures;
 
-use super::util::ease_out;
+use super::util::{ease_out, format_u32_into};
 use super::OsuIdleApp;
 
 impl OsuIdleApp {
@@ -18,7 +18,21 @@ impl OsuIdleApp {
             .unwrap_or([56, 189, 248, 255])
     }
 
-    pub(crate) fn draw_playfield(&self, painter: &egui::Painter, play: Rect, now: f64) {
+    pub(crate) fn draw_playfield(&mut self, painter: &egui::Painter, play: Rect, now: f64) {
+        // Earliest objects first → later / higher combo numbers paint on top when overlapping.
+        // Reuse scratch buffer to avoid allocating every frame under high AR / many actives.
+        self.playfield_order.clear();
+        self.playfield_order.extend(0..self.game.circles.len());
+        self.playfield_order.sort_by(|&a, &b| {
+            let ca = &self.game.circles[a];
+            let cb = &self.game.circles[b];
+            ca.hit_at
+                .partial_cmp(&cb.hit_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(ca.stack_height.cmp(&cb.stack_height).reverse())
+                .then(ca.id.cmp(&cb.id))
+        });
+
         let skin = self.skin.as_ref();
         let r = self.game.visual_radius_screen();
         // Legacy skin sprites are authored at 128×128 for OBJECT_RADIUS=64.
@@ -31,20 +45,11 @@ impl OsuIdleApp {
             .map(|s| s.config.hitcircle_overlay_above_number)
             .unwrap_or(true);
 
-        // Earliest objects first → later / higher combo numbers paint on top when overlapping.
-        let mut order: Vec<usize> = (0..self.game.circles.len()).collect();
-        order.sort_by(|&a, &b| {
-            let ca = &self.game.circles[a];
-            let cb = &self.game.circles[b];
-            ca.hit_at
-                .partial_cmp(&cb.hit_at)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(ca.stack_height.cmp(&cb.stack_height).reverse())
-                .then(ca.id.cmp(&cb.id))
-        });
-
         // Pass 1: approach circles (under hitcircles of later objects, still per-object tint).
-        for &idx in &order {
+        // Indexed loops so we don't hold a borrow of playfield_order across &self draws.
+        let order_len = self.playfield_order.len();
+        for oi in 0..order_len {
+            let idx = self.playfield_order[oi];
             let c = &self.game.circles[idx];
             if c.hit || c.missed {
                 continue;
@@ -81,19 +86,29 @@ impl OsuIdleApp {
         }
 
         // Pass 2: hitcircle body / overlay / combo number (later objects on top).
-        for &idx in &order {
-            let c = &self.game.circles[idx];
-            let center = self.game.to_screen(c.x, c.y);
-            let combo = self.combo_colour(c.combo_color);
+        for oi in 0..order_len {
+            let idx = self.playfield_order[oi];
+            let (center, combo, hit, missed, hit_at, expire_at, combo_number) = {
+                let c = &self.game.circles[idx];
+                (
+                    self.game.to_screen(c.x, c.y),
+                    self.combo_colour(c.combo_color),
+                    c.hit,
+                    c.missed,
+                    c.hit_at,
+                    c.expire_at,
+                    c.combo_number,
+                )
+            };
 
-            if c.hit || c.missed {
-                let end = if c.hit { c.hit_at } else { c.expire_at };
+            if hit || missed {
+                let end = if hit { hit_at } else { expire_at };
                 let age = ((now - end) / 240.0).clamp(0.0, 1.0) as f32;
                 if age >= 1.0 {
                     continue;
                 }
                 let alpha = ((1.0 - age) * 255.0) as u8;
-                let scale = if c.hit {
+                let scale = if hit {
                     1.0 + age * 0.4
                 } else {
                     1.0 - age * 0.12
@@ -105,13 +120,13 @@ impl OsuIdleApp {
                     sprite_diam * scale,
                     combo,
                     alpha,
-                    c.combo_number,
+                    combo_number,
                     overlay_above_number,
                 );
                 continue;
             }
 
-            let approach_start = c.hit_at - ap;
+            let approach_start = hit_at - ap;
             let fade_in = self.game.fade_in_ms().max(1.0);
             let since_appear = (now - approach_start).max(0.0);
             let fade_alpha = ((since_appear / fade_in).clamp(0.0, 1.0) * 255.0) as u8;
@@ -123,7 +138,7 @@ impl OsuIdleApp {
                 sprite_diam,
                 combo,
                 fade_alpha,
-                c.combo_number,
+                combo_number,
                 overlay_above_number,
             );
         }
@@ -351,7 +366,8 @@ impl OsuIdleApp {
             if combo_number == 0 || alpha < 8 {
                 return;
             }
-            let label = combo_number.to_string();
+            let mut num_buf = [0u8; 11];
+            let label = format_u32_into(combo_number, &mut num_buf);
             let font = egui::FontId::proportional((diam * 0.42).clamp(12.0, 64.0));
             // Soft outline so numbers stay readable on bright combo tints.
             let outline = Color32::from_rgba_unmultiplied(0, 0, 0, (alpha as u16 * 180 / 255) as u8);
@@ -359,7 +375,7 @@ impl OsuIdleApp {
                 painter.text(
                     center + Vec2::new(dx, dy),
                     egui::Align2::CENTER_CENTER,
-                    &label,
+                    label,
                     font.clone(),
                     outline,
                 );
@@ -367,7 +383,7 @@ impl OsuIdleApp {
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
-                &label,
+                label,
                 font,
                 white,
             );

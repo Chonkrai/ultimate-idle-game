@@ -5,10 +5,12 @@ mod playfield;
 mod results;
 mod util;
 
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use eframe::egui;
-use egui::{RichText, TextureHandle, ViewportCommand};
+use egui::{ColorImage, RichText, TextureHandle, ViewportCommand};
 
 use crate::audio::AudioEngine;
 use crate::beatmap::mirror::{
@@ -25,6 +27,7 @@ use crate::ui::theme::{self, MUTED};
 use crate::ui::widgets::primary_button;
 
 use keybinds::BindAction;
+use util::{decode_background_image, upload_background_texture};
 
 #[derive(Clone, Debug)]
 enum Screen {
@@ -103,6 +106,14 @@ pub struct OsuIdleApp {
     /// Live download progress for hub UI.
     mirror_download_progress: Option<(u64, Option<u64>)>,
     mirror_busy_label: String,
+    /// Last OS cursor visibility sent — avoid spamming ViewportCommand every frame.
+    os_cursor_visible: bool,
+    /// Scratch draw-order indices for the playfield (reused each frame).
+    playfield_order: Vec<usize>,
+    /// Background decode in flight (path → worker → ColorImage).
+    bg_load_rx: Option<mpsc::Receiver<Option<ColorImage>>>,
+    /// Throttle mirror progress string rebuilds.
+    last_mirror_progress_bytes: u64,
 }
 
 impl Default for OsuIdleApp {
@@ -150,6 +161,10 @@ impl Default for OsuIdleApp {
             mirror_job: None,
             mirror_download_progress: None,
             mirror_busy_label: String::new(),
+            os_cursor_visible: true,
+            playfield_order: Vec::with_capacity(32),
+            bg_load_rx: None,
+            last_mirror_progress_bytes: 0,
         }
     }
 }
@@ -310,20 +325,27 @@ impl OsuIdleApp {
                     received, total, ..
                 } => {
                     self.mirror_download_progress = Some((received, total));
-                    self.mirror_busy_label = match total {
-                        Some(t) if t > 0 => {
-                            format!(
-                                "Downloading… {:.1} / {:.1} MB",
-                                received as f64 / (1024.0 * 1024.0),
-                                t as f64 / (1024.0 * 1024.0)
-                            )
-                        }
-                        _ => format!(
-                            "Downloading… {:.1} MB",
-                            received as f64 / (1024.0 * 1024.0)
-                        ),
-                    };
-                    self.status = self.mirror_busy_label.clone();
+                    // Rebuild progress text at most every ~256 KiB to avoid per-chunk alloc churn.
+                    if received.saturating_sub(self.last_mirror_progress_bytes) >= 256 * 1024
+                        || received < self.last_mirror_progress_bytes
+                        || self.mirror_busy_label.is_empty()
+                    {
+                        self.last_mirror_progress_bytes = received;
+                        self.mirror_busy_label = match total {
+                            Some(t) if t > 0 => {
+                                format!(
+                                    "Downloading… {:.1} / {:.1} MB",
+                                    received as f64 / (1024.0 * 1024.0),
+                                    t as f64 / (1024.0 * 1024.0)
+                                )
+                            }
+                            _ => format!(
+                                "Downloading… {:.1} MB",
+                                received as f64 / (1024.0 * 1024.0)
+                            ),
+                        };
+                        self.status = self.mirror_busy_label.clone();
+                    }
                 }
                 MirrorJobEvent::DownloadImporting { set_id } => {
                     self.mirror_busy_label = format!("Importing set {set_id}…");
@@ -332,6 +354,7 @@ impl OsuIdleApp {
                 MirrorJobEvent::DownloadFinished { set_id, result } => {
                     self.mirror_download_progress = None;
                     self.mirror_busy_label.clear();
+                    self.last_mirror_progress_bytes = 0;
                     match result {
                         Ok(n) => {
                             self.library.rescan();
@@ -366,10 +389,41 @@ impl OsuIdleApp {
             while job.rx.try_recv().is_ok() {}
             self.mirror_download_progress = None;
             self.mirror_busy_label.clear();
+            self.last_mirror_progress_bytes = 0;
             self.status = match job.kind {
                 MirrorJobKind::Search => "Mirror search cancelled".into(),
                 MirrorJobKind::Download => "Download cancelled".into(),
             };
+        }
+    }
+
+    /// Kick a background decode for the map BG so map start does not hitch on large JPEGs.
+    pub(crate) fn start_background_load(&mut self, path: PathBuf) {
+        self.bg_texture = None;
+        self.bg_load_rx = None;
+        let (tx, rx) = mpsc::channel();
+        self.bg_load_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_background_image(&path));
+        });
+    }
+
+    fn poll_background_load(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.bg_load_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(image)) => {
+                self.bg_load_rx = None;
+                self.bg_texture = Some(upload_background_texture(ctx, image));
+            }
+            Ok(None) => {
+                self.bg_load_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.bg_load_rx = None;
+            }
         }
     }
 
@@ -438,10 +492,11 @@ impl eframe::App for OsuIdleApp {
             self.skin = Some(load_skin(ctx));
         }
 
-        let wall_now = ctx.input(|i| i.time) * 1000.0;
+        let (wall_now, focused) = ctx.input(|i| (i.time * 1000.0, i.focused));
         self.sync_wall_anchor(wall_now);
-        self.game.window_focused = ctx.input(|i| i.focused);
+        self.game.window_focused = focused;
         self.poll_mirror_job(ctx);
+        self.poll_background_load(ctx);
 
         // Start delayed audio after AudioLeadIn.
         if matches!(self.screen, Screen::Playing)
@@ -503,6 +558,7 @@ impl eframe::App for OsuIdleApp {
                     self.music.stop();
                     self.map_clock = None;
                     self.bg_texture = None;
+                    self.bg_load_rx = None;
                     self.paused = false;
                     self.screen = Screen::Results(results);
                 }
@@ -523,31 +579,37 @@ impl eframe::App for OsuIdleApp {
         }
 
         // Hide OS cursor for the whole window while playing — only the skin cursor/trail shows.
-        if matches!(self.screen, Screen::Playing) {
-            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
-        } else {
-            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+        let want_os_cursor = !matches!(self.screen, Screen::Playing);
+        if want_os_cursor != self.os_cursor_visible {
+            self.os_cursor_visible = want_os_cursor;
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(want_os_cursor));
         }
 
         ctx.request_repaint();
 
-        match self.screen.clone() {
-            Screen::Hub => self.draw_hub(ctx, now),
-            Screen::Playing => self.draw_playing(ctx, now),
-            Screen::Results(results) => self.draw_results(ctx, &results, now),
+        // Avoid cloning Screen::Results (string-heavy) every frame.
+        if matches!(self.screen, Screen::Hub) {
+            self.draw_hub(ctx, now);
+        } else if matches!(self.screen, Screen::Playing) {
+            self.draw_playing(ctx, now);
+        } else if let Screen::Results(results) = &self.screen {
+            let results = results.clone();
+            self.draw_results(ctx, &results, now);
         }
 
-        if let Some(offline) = self.game.pending_offline.clone() {
+        if let Some(offline) = self.game.pending_offline.as_ref() {
+            let mins = offline.away_ms as f64 / 60_000.0;
+            let earned = offline.earned_pp;
+            let hits = offline.estimated_hits;
             egui::Window::new("Welcome back")
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    let mins = offline.away_ms as f64 / 60_000.0;
                     ui.label(format!("Away for {:.1} minutes", mins));
                     ui.label(format!(
                         "Idle earned {} PP (~{} hits)",
-                        format_num(offline.earned_pp),
-                        offline.estimated_hits
+                        format_num(earned),
+                        hits
                     ));
                     if primary_button(ui, "Nice").clicked() {
                         self.game.clear_offline();
@@ -578,6 +640,6 @@ impl eframe::App for OsuIdleApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.music.stop();
-        self.game.persist();
+        self.game.persist_blocking();
     }
 }
