@@ -45,8 +45,9 @@ impl LibrarySort {
 
     pub fn label(self) -> &'static str {
         match self {
-            LibrarySort::StarsAsc => "★ Low → High",
-            LibrarySort::StarsDesc => "★ High → Low",
+            // ASCII hyphen — egui default fonts lack → and show a tofu box.
+            LibrarySort::StarsAsc => "★ Low - High",
+            LibrarySort::StarsDesc => "★ High - Low",
             LibrarySort::Artist => "Artist",
             LibrarySort::Title => "Title",
         }

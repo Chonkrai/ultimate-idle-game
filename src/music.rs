@@ -88,10 +88,13 @@ impl MusicPlayer {
         self.sink.as_ref().map(|s| s.is_paused()).unwrap_or(false)
     }
 
-    #[allow(dead_code)]
-    pub fn try_seek(&self, ms: f64) {
-        if let Some(s) = &self.sink {
-            let _ = s.try_seek(Duration::from_secs_f64((ms / 1000.0).max(0.0)));
-        }
+    /// Seek the playing stream to `ms` on the audio timeline. Returns false if
+    /// seek is unsupported for the current decoder.
+    pub fn try_seek(&self, ms: f64) -> bool {
+        let Some(s) = &self.sink else {
+            return false;
+        };
+        s.try_seek(Duration::from_secs_f64((ms / 1000.0).max(0.0)))
+            .is_ok()
     }
 }

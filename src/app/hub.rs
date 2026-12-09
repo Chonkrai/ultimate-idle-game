@@ -1,5 +1,5 @@
 use eframe::egui;
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::beatmap::library::LibrarySort;
 use crate::beatmap::mirror::{spawn_download, spawn_search, MirrorJobKind};
@@ -15,6 +15,52 @@ use crate::ui::widgets::{
 use super::keybinds::{self, BindAction};
 use super::util::{format_length, upgrade_effect_blurb};
 use super::{HubTab, OsuIdleApp, Screen};
+
+/// UV rect for cover/crop fit (preserve aspect, center crop) — lazer song-panel style.
+fn cover_uv(tex_size: Vec2, dest: Rect) -> Rect {
+    let tw = tex_size.x.max(1.0);
+    let th = tex_size.y.max(1.0);
+    let tex_aspect = tw / th;
+    let dest_aspect = dest.width() / dest.height().max(1.0);
+    if tex_aspect > dest_aspect {
+        // Wider than panel — crop left/right.
+        let visible_w = (dest_aspect / tex_aspect).clamp(0.01, 1.0);
+        let u0 = (1.0 - visible_w) * 0.5;
+        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u0 + visible_w, 1.0))
+    } else {
+        // Taller than panel — crop top/bottom.
+        let visible_h = (tex_aspect / dest_aspect).clamp(0.01, 1.0);
+        let v0 = (1.0 - visible_h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, v0), Pos2::new(1.0, v0 + visible_h))
+    }
+}
+
+#[cfg(test)]
+mod cover_uv_tests {
+    use super::cover_uv;
+    use egui::{Pos2, Rect, Vec2};
+
+    #[test]
+    fn landscape_into_square_crops_sides() {
+        let uv = cover_uv(
+            Vec2::new(1920.0, 1080.0),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 200.0)),
+        );
+        assert!(uv.min.x > 0.05 && uv.max.x < 0.95, "should crop sides");
+        assert!((uv.min.y - 0.0).abs() < 1e-4 && (uv.max.y - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn landscape_into_wide_strip_crops_top_bottom() {
+        // Song rows are short+wide → cover by filling width and cropping height.
+        let uv = cover_uv(
+            Vec2::new(1920.0, 1080.0),
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 66.0)),
+        );
+        assert!((uv.min.x - 0.0).abs() < 1e-4 && (uv.max.x - 1.0).abs() < 1e-4);
+        assert!(uv.min.y > 0.05 && uv.max.y < 0.95, "should crop top/bottom");
+    }
+}
 
 impl OsuIdleApp {
     pub(crate) fn auto_unlocked(&self) -> bool {
@@ -310,6 +356,7 @@ impl OsuIdleApp {
                                 stars,
                                 length_ms,
                                 key,
+                                bg_path,
                             ) = {
                                 let e = &self.library.entries[idx];
                                 (
@@ -320,26 +367,73 @@ impl OsuIdleApp {
                                     e.map.star_rating,
                                     e.map.length_ms,
                                     e.key.clone(),
+                                    e.map.background_path(),
                                 )
                             };
+                            if let Some(path) = bg_path {
+                                self.request_library_thumb(&key, path);
+                            }
                             let selected = self.selected_local == Some(idx);
                             let gate = self.game.map_gate_info(&key, stars);
                             let len = format_length(length_ms);
+                            let thumb = self.library_thumbs.get(&key).cloned();
 
-                            let frame = if selected {
-                                theme::glass_frame_selected()
+                            let row_h = ROW_HEIGHT - 6.0;
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_h),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter_at(row_rect);
+                            let radius = 12.0;
+                            if let Some(tex) = thumb.as_ref() {
+                                // Lazer-style cover: center-crop preserve aspect (never stretch).
+                                let uv = cover_uv(tex.size_vec2(), row_rect);
+                                painter.image(tex.id(), row_rect, uv, Color32::WHITE);
+                                painter.rect_filled(
+                                    row_rect,
+                                    radius,
+                                    Color32::from_rgba_unmultiplied(
+                                        6,
+                                        8,
+                                        14,
+                                        if selected { 150 } else { 185 },
+                                    ),
+                                );
                             } else {
-                                theme::glass_frame()
+                                painter.rect_filled(
+                                    row_rect,
+                                    radius,
+                                    if selected {
+                                        Color32::from_rgba_unmultiplied(0x0E, 0x22, 0x28, 230)
+                                    } else {
+                                        theme::GLASS_FILL
+                                    },
+                                );
+                            }
+                            let stroke = if selected {
+                                Stroke::new(1.5_f32, theme::ACCENT_RING)
+                            } else {
+                                Stroke::new(1.0_f32, theme::GLASS_EDGE)
                             };
+                            painter.rect_stroke(
+                                row_rect,
+                                radius,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
 
-                            let response = frame.show(ui, |ui| {
+                            let mut play_clicked = false;
+                            let mut unlock_clicked = false;
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(row_rect.shrink2(Vec2::new(12.0, 8.0))),
+                                |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
                                                 RichText::new(format!("{artist} — {title}"))
-                                                .size(theme::FONT_BODY)
-                                                .strong()
-                                                .color(if selected { TEXT } else { TEXT_DIM }),
+                                                    .size(theme::FONT_BODY)
+                                                    .strong()
+                                                    .color(if selected { TEXT } else { TEXT_DIM }),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
@@ -366,9 +460,7 @@ impl OsuIdleApp {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 if gate.unlocked {
                                                     if primary_button(ui, "Play").clicked() {
-                                                        let map =
-                                                            self.library.entries[idx].map.clone();
-                                                        self.play_map(ctx, map);
+                                                        play_clicked = true;
                                                     }
                                                 } else {
                                                     let can = self.game.save.pp >= gate.unlock_cost;
@@ -382,29 +474,29 @@ impl OsuIdleApp {
                                                         )
                                                         .clicked()
                                                         {
-                                                            if self.game.try_unlock_map(
-                                                                &key,
-                                                                stars,
-                                                            ) {
-                                                                self.status =
-                                                                    format!("Unlocked {title}");
-                                                            } else {
-                                                                self.status =
-                                                                    "Not enough PP to unlock"
-                                                                        .into();
-                                                            }
+                                                            unlock_clicked = true;
                                                         }
                                                     });
                                                 }
                                             },
                                         );
                                     });
-                                })
-                                .response;
+                                },
+                            );
 
-                            if response.clicked() {
+                            if play_clicked {
+                                let map = self.library.entries[idx].map.clone();
+                                self.play_map(ctx, map);
+                            } else if unlock_clicked {
+                                if self.game.try_unlock_map(&key, stars) {
+                                    self.status = format!("Unlocked {title}");
+                                } else {
+                                    self.status = "Not enough PP to unlock".into();
+                                }
+                            } else if row_resp.clicked() {
                                 self.selected_local = Some(idx);
                             }
+                            ui.add_space(4.0);
                         }
                     });
                 }

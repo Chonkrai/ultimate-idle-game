@@ -107,6 +107,7 @@ pub fn glass_frame() -> Frame {
 }
 
 /// Selected glass (teal wash + glow stroke).
+#[allow(dead_code)] // Kept for non-library panels; song rows paint BG overlays manually.
 pub fn glass_frame_selected() -> Frame {
     Frame::new()
         .fill(Color32::from_rgba_unmultiplied(0x0E, 0x22, 0x28, 230))

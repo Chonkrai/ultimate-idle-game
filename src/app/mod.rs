@@ -5,6 +5,7 @@ mod playfield;
 mod results;
 mod util;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -27,7 +28,9 @@ use crate::ui::theme::{self, MUTED};
 use crate::ui::widgets::primary_button;
 
 use keybinds::BindAction;
-use util::{decode_background_image, upload_background_texture};
+use util::{
+    decode_background_image, decode_library_thumb, upload_background_texture, upload_library_thumb,
+};
 
 #[derive(Clone, Debug)]
 enum Screen {
@@ -114,6 +117,10 @@ pub struct OsuIdleApp {
     bg_load_rx: Option<mpsc::Receiver<Option<ColorImage>>>,
     /// Throttle mirror progress string rebuilds.
     last_mirror_progress_bytes: u64,
+    /// Lazer-style song-select row backgrounds (keyed by map key).
+    library_thumbs: HashMap<String, TextureHandle>,
+    library_thumb_loading: HashSet<String>,
+    library_thumb_rx: Vec<(String, mpsc::Receiver<Option<ColorImage>>)>,
 }
 
 impl Default for OsuIdleApp {
@@ -165,6 +172,9 @@ impl Default for OsuIdleApp {
             playfield_order: Vec::with_capacity(32),
             bg_load_rx: None,
             last_mirror_progress_bytes: 0,
+            library_thumbs: HashMap::new(),
+            library_thumb_loading: HashSet::new(),
+            library_thumb_rx: Vec::new(),
         }
     }
 }
@@ -213,6 +223,70 @@ impl OsuIdleApp {
 
     pub(crate) fn pause_key(&self) -> egui::Key {
         keybinds::resolve_key(&self.game.save.settings, BindAction::Pause)
+    }
+
+    pub(crate) fn skip_key(&self) -> egui::Key {
+        keybinds::resolve_key(&self.game.save.settings, BindAction::Skip)
+    }
+
+    /// osu!-style: skip available when first hit is still >5s away.
+    pub(crate) fn can_skip_intro(&self, now: f64) -> bool {
+        const SKIP_GAP_MS: f64 = 5_000.0;
+        if self.paused || self.game.mode != PlayMode::Map {
+            return false;
+        }
+        self.game
+            .map_session
+            .as_ref()
+            .and_then(|s| s.first_hit_at())
+            .is_some_and(|first| first - now > SKIP_GAP_MS)
+    }
+
+    /// Jump to ~1s before the first note (seek audio + clock).
+    pub(crate) fn skip_intro(&mut self, ctx: &egui::Context, wall_now: f64) {
+        const SKIP_LANDING_MS: f64 = 1_000.0;
+        let Some(first) = self
+            .game
+            .map_session
+            .as_ref()
+            .and_then(|s| s.first_hit_at())
+        else {
+            return;
+        };
+        let target = (first - SKIP_LANDING_MS).max(0.0);
+
+        // Ensure audio is playing so seek has a sink.
+        if self
+            .map_clock
+            .as_ref()
+            .is_some_and(|c| !c.audio_started())
+        {
+            if let Some(map) = self.retry_map.as_ref() {
+                match self.music.play_file(&map.audio_path()) {
+                    Ok(()) => {
+                        self.music.set_volume(self.game.save.settings.music_volume);
+                    }
+                    Err(e) => {
+                        self.status = format!("Audio: {e}");
+                    }
+                }
+            }
+            let after = ctx.input(|i| i.time) * 1000.0;
+            if let Some(c) = self.map_clock.as_mut() {
+                c.mark_audio_started(after);
+            }
+        }
+
+        let _ = self.music.try_seek(target);
+        let after = ctx.input(|i| i.time) * 1000.0;
+        if let Some(c) = self.map_clock.as_mut() {
+            c.skip_to(target, after.max(wall_now));
+        }
+        self.last_time = target;
+        // Drop any circles that somehow appeared before the skip landing.
+        self.game
+            .circles
+            .retain(|c| c.hit_at + 50.0 >= target || c.hit || c.missed);
     }
 
     /// Immediate keydown / click hits using high-res Instant → map clock.
@@ -427,6 +501,41 @@ impl OsuIdleApp {
         }
     }
 
+    /// Kick a tiny BG decode for song-select rows (lazer-style panel art).
+    pub(crate) fn request_library_thumb(&mut self, key: &str, path: PathBuf) {
+        if self.library_thumbs.contains_key(key) || self.library_thumb_loading.contains(key) {
+            return;
+        }
+        self.library_thumb_loading.insert(key.to_string());
+        let (tx, rx) = mpsc::channel();
+        self.library_thumb_rx.push((key.to_string(), rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_library_thumb(&path));
+        });
+    }
+
+    fn poll_library_thumbs(&mut self, ctx: &egui::Context) {
+        let pending = std::mem::take(&mut self.library_thumb_rx);
+        let mut still = Vec::with_capacity(pending.len());
+        for (key, rx) in pending {
+            match rx.try_recv() {
+                Ok(Some(image)) => {
+                    self.library_thumb_loading.remove(&key);
+                    let tex = upload_library_thumb(ctx, &key, image);
+                    self.library_thumbs.insert(key, tex);
+                }
+                Ok(None) => {
+                    self.library_thumb_loading.remove(&key);
+                }
+                Err(mpsc::TryRecvError::Empty) => still.push((key, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.library_thumb_loading.remove(&key);
+                }
+            }
+        }
+        self.library_thumb_rx = still;
+    }
+
     fn tick_offset_calibrator(&mut self, ctx: &egui::Context) {
         if !self.offset_cal.active {
             return;
@@ -497,6 +606,7 @@ impl eframe::App for OsuIdleApp {
         self.game.window_focused = focused;
         self.poll_mirror_job(ctx);
         self.poll_background_load(ctx);
+        self.poll_library_thumbs(ctx);
 
         // Start delayed audio after AudioLeadIn.
         if matches!(self.screen, Screen::Playing)
@@ -542,6 +652,14 @@ impl eframe::App for OsuIdleApp {
             }
 
             if !self.paused {
+                // Intro skip (Space by default) when there's a long gap before the first note.
+                if self.can_skip_intro(now) {
+                    let skip = self.skip_key();
+                    if ctx.input(|i| i.key_pressed(skip)) {
+                        self.skip_intro(ctx, wall_now);
+                    }
+                }
+
                 // Hit input before simulation so presses aren't delayed a frame behind update.
                 self.poll_hit_input(ctx, wall_now);
 

@@ -5,9 +5,10 @@ use crate::beatmap::parse::Beatmap;
 use crate::game::balance::{approach_rate, current_bpm, PLAYFIELD_H, PLAYFIELD_W};
 use crate::game::engine::PlayMode;
 use crate::map_clock::MapClock;
-use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED};
+use crate::ui::theme::{self, ACCENT, BG_DEEP, MUTED, TEXT};
 use crate::ui::widgets::{danger_button, ghost_button, primary_button};
 
+use super::keybinds;
 use super::util::format_score_digits;
 use super::{HubTab, OsuIdleApp, Screen};
 
@@ -85,19 +86,14 @@ impl OsuIdleApp {
                     StrokeKind::Inside,
                 );
 
-                if !self.paused {
-                    // Raw pointer → osu! coords anywhere in the window (no smoothing).
-                    // OS cursor is hidden for the whole viewport; skin cursor always follows.
-                    if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                        let (ox, oy) = self.game.to_osu(pos);
-                        self.game.cursor_x = ox;
-                        self.game.cursor_y = oy;
-                        self.game.cursor_in_field = play.contains(pos);
-                    }
-                    // Key / click hits are handled in App::update via poll_hit_input
-                    // (high-res Instant → map clock) before the simulation step.
-                    let _ = response;
+                // Cursor keeps tracking while paused (menu open); hits stay gated in poll_hit_input.
+                if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+                    let (ox, oy) = self.game.to_osu(pos);
+                    self.game.cursor_x = ox;
+                    self.game.cursor_y = oy;
+                    self.game.cursor_in_field = play.contains(pos);
                 }
+                let _ = response;
 
                 self.draw_playfield(&painter, play, now);
                 self.draw_play_hud_overlay(&painter, play, now);
@@ -129,6 +125,24 @@ impl OsuIdleApp {
                     });
                 });
             });
+
+        // osu!-style intro skip prompt (rebindable; default Space).
+        if !self.paused && self.can_skip_intro(now) {
+            let skip_label = keybinds::key_display(self.skip_key());
+            egui::Area::new(egui::Id::new("skip_intro_hint"))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -48.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    theme::play_hud_frame().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Press {skip_label} to skip"))
+                                .strong()
+                                .size(theme::FONT_BODY)
+                                .color(TEXT),
+                        );
+                    });
+                });
+        }
 
         // Centered pause menu: Esc resumes; Quit returns to hub.
         if self.paused {
@@ -181,12 +195,8 @@ impl OsuIdleApp {
         };
 
         let (progress_label, progress_frac) = if let Some(s) = &self.game.map_session {
-            let total = s.map.hit_objects.len().max(1);
-            let done = s
-                .object_index
-                .min(total)
-                .saturating_sub(self.game.circles.iter().filter(|c| !c.hit && !c.missed).count());
-            let done = done.min(total);
+            let total = s.playable_total().max(1);
+            let done = s.judged_count().min(total);
             let frac = done as f32 / total as f32;
             (format!("{done} / {total}"), frac)
         } else {
@@ -299,11 +309,13 @@ impl OsuIdleApp {
             .set_volume(self.game.save.settings.music_volume);
 
         let wall_now = ctx.input(|i| i.time) * 1000.0;
-        let lead_in = map.audio_lead_in_ms.max(0.0);
+        // Always give a short prep window after Play (osu AudioLeadIn, with a floor).
+        const MIN_LEAD_IN_MS: f64 = 1_500.0;
+        let lead_in = map.audio_lead_in_ms.max(0.0).max(MIN_LEAD_IN_MS);
         self.map_clock = Some(MapClock::start(wall_now, lead_in));
         self.retry_map = Some(map.clone());
         self.game.start_map(map);
-        // Timeline starts at -lead_in (0 when lead_in is 0).
+        // Timeline starts at -lead_in.
         self.last_time = -lead_in;
         self.paused = false;
         self.screen = Screen::Playing;
