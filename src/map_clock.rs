@@ -149,6 +149,26 @@ impl MapClock {
     pub fn last_now_ms(&self) -> f64 {
         self.last_now_ms
     }
+
+    pub fn audio_started(&self) -> bool {
+        self.audio_started
+    }
+
+    /// Jump the gameplay timeline to `target_ms` (audio timeline). Used by intro skip.
+    /// Caller must seek the music sink to the same target when audio is playing.
+    pub fn skip_to(&mut self, target_ms: f64, wall_now_ms: f64) {
+        let target = target_ms.max(0.0);
+        let live_pause = self
+            .paused_at_wall_ms
+            .map(|at| (wall_now_ms - at).max(0.0))
+            .unwrap_or(0.0);
+        self.audio_started = true;
+        // Prefer sink after seek settles; wall stays aligned as fallback.
+        self.audio_locked = false;
+        self.session_wall_ms =
+            wall_now_ms - self.lead_in_ms - target - self.paused_total_ms - live_pause;
+        self.last_now_ms = target;
+    }
 }
 
 #[cfg(test)]
@@ -239,5 +259,18 @@ mod tests {
         // Even if a stale read would go backward, clock stays monotonic.
         let t1 = clock.now_ms(100.0, &music, 0.0);
         assert!(t1 + 0.01 >= t0 - 35.0, "jumped backward: {t0} -> {t1}");
+    }
+
+    #[test]
+    fn skip_to_jumps_timeline_forward() {
+        let mut clock = MapClock::start(0.0, 1_500.0);
+        let music = MusicPlayer::new();
+        let _ = clock.now_ms(200.0, &music, 0.0);
+        clock.skip_to(29_000.0, 200.0);
+        assert!(clock.audio_started());
+        let t = clock.now_ms(200.0, &music, 0.0);
+        assert!((t - 29_000.0).abs() < 0.01, "got {t}");
+        let t2 = clock.now_ms(700.0, &music, 0.0);
+        assert!((t2 - 29_500.0).abs() < 0.01, "got {t2}");
     }
 }

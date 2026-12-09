@@ -66,6 +66,10 @@ impl MapSession {
     pub fn judged_count(&self) -> usize {
         (self.map_hits300 + self.map_hits100 + self.map_hits50 + self.map_misses) as usize
     }
+
+    pub fn first_hit_at(&self) -> Option<f64> {
+        self.pending.first().map(|c| c.hit_at)
+    }
 }
 
 pub struct Game {

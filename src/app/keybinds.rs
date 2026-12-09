@@ -10,16 +10,19 @@ pub enum BindAction {
     HitPrimary,
     HitSecondary,
     Pause,
+    Skip,
 }
 
 impl BindAction {
-    pub const ALL: &'static [Self] = &[Self::HitPrimary, Self::HitSecondary, Self::Pause];
+    pub const ALL: &'static [Self] =
+        &[Self::HitPrimary, Self::HitSecondary, Self::Pause, Self::Skip];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::HitPrimary => "Hit key 1",
             Self::HitSecondary => "Hit key 2",
             Self::Pause => "Pause / resume",
+            Self::Skip => "Skip intro",
         }
     }
 
@@ -28,6 +31,7 @@ impl BindAction {
             Self::HitPrimary => &settings.key_z,
             Self::HitSecondary => &settings.key_x,
             Self::Pause => &settings.key_pause,
+            Self::Skip => &settings.key_skip,
         }
     }
 
@@ -36,6 +40,7 @@ impl BindAction {
             Self::HitPrimary => &mut settings.key_z,
             Self::HitSecondary => &mut settings.key_x,
             Self::Pause => &mut settings.key_pause,
+            Self::Skip => &mut settings.key_skip,
         }
     }
 
@@ -44,6 +49,7 @@ impl BindAction {
             Self::HitPrimary => Key::Z,
             Self::HitSecondary => Key::X,
             Self::Pause => Key::Escape,
+            Self::Skip => Key::Space,
         }
     }
 }
@@ -92,6 +98,7 @@ pub fn reset_keybinds(settings: &mut Settings) {
     settings.key_z = key_to_storage(BindAction::HitPrimary.default_key());
     settings.key_x = key_to_storage(BindAction::HitSecondary.default_key());
     settings.key_pause = key_to_storage(BindAction::Pause.default_key());
+    settings.key_skip = key_to_storage(BindAction::Skip.default_key());
 }
 
 /// Normalize invalid / empty saved strings to defaults (called on load).
@@ -155,9 +162,11 @@ mod tests {
         assign_key(&mut s, BindAction::HitPrimary, Key::A);
         assign_key(&mut s, BindAction::HitSecondary, Key::S);
         assign_key(&mut s, BindAction::Pause, Key::P);
+        assign_key(&mut s, BindAction::Skip, Key::Enter);
         reset_keybinds(&mut s);
         assert_eq!(resolve_key(&s, BindAction::HitPrimary), Key::Z);
         assert_eq!(resolve_key(&s, BindAction::HitSecondary), Key::X);
         assert_eq!(resolve_key(&s, BindAction::Pause), Key::Escape);
+        assert_eq!(resolve_key(&s, BindAction::Skip), Key::Space);
     }
 }

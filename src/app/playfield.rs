@@ -264,14 +264,13 @@ impl OsuIdleApp {
                 auto_tint,
             );
         } else {
+            // Solid core only — never an outline/approach-style ring around the cursor.
             let color = if self.game.save.auto_enabled {
                 Color32::from_rgb(52, 211, 153)
             } else {
                 Color32::from_rgb(250, 204, 21)
             };
-            let rad = cursor_d * 0.22;
-            painter.circle_stroke(pos, rad, Stroke::new(2.0_f32, color));
-            painter.circle_filled(pos, (cursor_d * 0.05).max(2.0), Color32::from_rgb(253, 230, 138));
+            painter.circle_filled(pos, (cursor_d * 0.18).max(4.0), color);
         }
     }
 

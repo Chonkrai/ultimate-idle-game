@@ -186,6 +186,9 @@ pub struct Settings {
     /// Pause / resume during play (default Escape).
     #[serde(default = "default_key_pause")]
     pub key_pause: String,
+    /// Skip long intro (default Space).
+    #[serde(default = "default_key_skip")]
+    pub key_skip: String,
     pub reduced_motion: bool,
     #[serde(default)]
     pub music_volume: f32,
@@ -205,6 +208,10 @@ fn default_key_pause() -> String {
     "Escape".into()
 }
 
+fn default_key_skip() -> String {
+    "Space".into()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -213,6 +220,7 @@ impl Default for Settings {
             key_z: "Z".into(),
             key_x: "X".into(),
             key_pause: default_key_pause(),
+            key_skip: default_key_skip(),
             reduced_motion: false,
             music_volume: 0.45,
             audio_offset_ms: 0,

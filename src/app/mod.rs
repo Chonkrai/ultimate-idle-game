@@ -225,6 +225,70 @@ impl OsuIdleApp {
         keybinds::resolve_key(&self.game.save.settings, BindAction::Pause)
     }
 
+    pub(crate) fn skip_key(&self) -> egui::Key {
+        keybinds::resolve_key(&self.game.save.settings, BindAction::Skip)
+    }
+
+    /// osu!-style: skip available when first hit is still >5s away.
+    pub(crate) fn can_skip_intro(&self, now: f64) -> bool {
+        const SKIP_GAP_MS: f64 = 5_000.0;
+        if self.paused || self.game.mode != PlayMode::Map {
+            return false;
+        }
+        self.game
+            .map_session
+            .as_ref()
+            .and_then(|s| s.first_hit_at())
+            .is_some_and(|first| first - now > SKIP_GAP_MS)
+    }
+
+    /// Jump to ~1s before the first note (seek audio + clock).
+    pub(crate) fn skip_intro(&mut self, ctx: &egui::Context, wall_now: f64) {
+        const SKIP_LANDING_MS: f64 = 1_000.0;
+        let Some(first) = self
+            .game
+            .map_session
+            .as_ref()
+            .and_then(|s| s.first_hit_at())
+        else {
+            return;
+        };
+        let target = (first - SKIP_LANDING_MS).max(0.0);
+
+        // Ensure audio is playing so seek has a sink.
+        if self
+            .map_clock
+            .as_ref()
+            .is_some_and(|c| !c.audio_started())
+        {
+            if let Some(map) = self.retry_map.as_ref() {
+                match self.music.play_file(&map.audio_path()) {
+                    Ok(()) => {
+                        self.music.set_volume(self.game.save.settings.music_volume);
+                    }
+                    Err(e) => {
+                        self.status = format!("Audio: {e}");
+                    }
+                }
+            }
+            let after = ctx.input(|i| i.time) * 1000.0;
+            if let Some(c) = self.map_clock.as_mut() {
+                c.mark_audio_started(after);
+            }
+        }
+
+        let _ = self.music.try_seek(target);
+        let after = ctx.input(|i| i.time) * 1000.0;
+        if let Some(c) = self.map_clock.as_mut() {
+            c.skip_to(target, after.max(wall_now));
+        }
+        self.last_time = target;
+        // Drop any circles that somehow appeared before the skip landing.
+        self.game
+            .circles
+            .retain(|c| c.hit_at + 50.0 >= target || c.hit || c.missed);
+    }
+
     /// Immediate keydown / click hits using high-res Instant → map clock.
     fn poll_hit_input(&mut self, ctx: &egui::Context, wall_now: f64) {
         if self.paused || self.game.save.auto_enabled {
@@ -588,6 +652,14 @@ impl eframe::App for OsuIdleApp {
             }
 
             if !self.paused {
+                // Intro skip (Space by default) when there's a long gap before the first note.
+                if self.can_skip_intro(now) {
+                    let skip = self.skip_key();
+                    if ctx.input(|i| i.key_pressed(skip)) {
+                        self.skip_intro(ctx, wall_now);
+                    }
+                }
+
                 // Hit input before simulation so presses aren't delayed a frame behind update.
                 self.poll_hit_input(ctx, wall_now);
 
