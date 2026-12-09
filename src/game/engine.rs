@@ -37,6 +37,8 @@ pub struct MapSession {
     pub map: Beatmap,
     pub object_index: usize,
     pub combo_color: usize,
+    /// 1-based combo serial for hitcircle numbers (resets on new_combo).
+    pub combo_serial: u32,
     pub map_hits300: u64,
     pub map_hits100: u64,
     pub map_hits50: u64,
@@ -296,12 +298,14 @@ impl Game {
         self.popups.clear();
         self.bursts.clear();
         self.particles.clear();
+        self.cursor_trail.clear();
         self.save.combo = 0;
         self.auto_live = AutoLiveStats::default();
         self.map_session = Some(MapSession {
             map,
             object_index: 0,
             combo_color: 0,
+            combo_serial: 0,
             map_hits300: 0,
             map_hits100: 0,
             map_hits50: 0,
@@ -456,6 +460,8 @@ impl Game {
             let id = self.next_id;
             self.next_id += 1;
             let color = self.seq.combo_color;
+            self.seq.combo_serial = self.seq.combo_serial.saturating_add(1).max(1);
+            let combo_number = self.seq.combo_serial;
             self.circles.push(HitCircle {
                 id,
                 base_x: note.x,
@@ -468,6 +474,7 @@ impl Game {
                 missed: false,
                 stack_height: 0,
                 combo_color: color,
+                combo_number,
             });
             spawned = true;
         }
@@ -490,32 +497,51 @@ impl Game {
         let cs = session.map.cs;
 
         let mut spawned = false;
-        while session.object_index < session.map.hit_objects.len()
-            && self.circles.iter().filter(|c| !c.hit && !c.missed).count() < MAX_ACTIVE_CIRCLES * 2
-        {
+        // No active-cap delay: spawn every playable object as soon as it enters
+        // the approach window so timing matches the .osu from the first note.
+        while session.object_index < session.map.hit_objects.len() {
             let obj = &session.map.hit_objects[session.object_index];
             let hit_at = obj.time_ms;
             if hit_at - ap > now + 50.0 {
                 break;
             }
+
             if obj.new_combo {
                 session.combo_color = (session.combo_color + 1) % 5;
+                session.combo_serial = 0;
             }
+
+            // Exact map mode: only real tap objects (circles + slider heads).
+            // Do not inject synthetic slider tails / spinner midpoints / endless patterns.
+            let playable = matches!(
+                obj.kind,
+                crate::beatmap::HitObjectKind::Circle | crate::beatmap::HitObjectKind::SliderHead
+            );
+            if !playable {
+                session.object_index += 1;
+                continue;
+            }
+
+            session.combo_serial = session.combo_serial.saturating_add(1).max(1);
             let color = session.combo_color;
+            let combo_number = session.combo_serial;
             let id = self.next_id;
             self.next_id += 1;
+            let x = obj.x.clamp(0.0, PLAYFIELD_W);
+            let y = obj.y.clamp(0.0, PLAYFIELD_H);
             self.circles.push(HitCircle {
                 id,
-                base_x: obj.x.clamp(0.0, PLAYFIELD_W),
-                base_y: obj.y.clamp(0.0, PLAYFIELD_H),
-                x: obj.x.clamp(0.0, PLAYFIELD_W),
-                y: obj.y.clamp(0.0, PLAYFIELD_H),
+                base_x: x,
+                base_y: y,
+                x,
+                y,
                 hit_at,
                 expire_at: hit_at + windows.miss,
                 hit: false,
                 missed: false,
                 stack_height: 0,
                 combo_color: color,
+                combo_number,
             });
             session.object_index += 1;
             spawned = true;
@@ -1228,6 +1254,7 @@ mod hit_feel_tests {
             missed: false,
             stack_height: 0,
             combo_color: 0,
+            combo_number: 1,
         });
     }
 
@@ -1298,5 +1325,58 @@ mod hit_feel_tests {
         game.try_hit(1000.0);
         assert!(game.circles[0].hit);
         assert!(!game.circles[0].missed);
+    }
+
+    #[test]
+    fn map_mode_spawns_only_playable_osu_objects_with_combo_numbers() {
+        use crate::beatmap::parse::parse_osu_str;
+        use std::path::Path;
+
+        const SAMPLE: &str = r#"osu file format v14
+[General]
+AudioFilename: song.mp3
+AudioLeadIn: 0
+
+[Metadata]
+Title: Test
+Artist: Artist
+Creator: Mapper
+Version: Easy
+BeatmapID: 1
+BeatmapSetID: 10
+
+[Difficulty]
+HPDrainRate:5
+CircleSize:3
+OverallDifficulty:4
+ApproachRate:5
+SliderMultiplier:1.4
+
+[TimingPoints]
+0,500,4,2,0,100,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+100,100,1500,2,0,B|200:100|300:150,1,150
+256,192,3000,12,0,4000
+"#;
+        let map = parse_osu_str(SAMPLE, Path::new("test.osu")).unwrap();
+        // Parser keeps tails/spinners for stars; gameplay must not spawn them.
+        assert!(map.hit_objects.len() > 2);
+
+        let mut game = Game::new();
+        game.start_map(map);
+        // Inside AR5 preempt of circle (t=1000) and slider head (t=1500); before expire.
+        game.update(16.0, 400.0);
+
+        assert_eq!(game.circles.len(), 2, "only circle + slider head");
+        assert_eq!(game.circles[0].combo_number, 1);
+        assert_eq!(game.circles[1].combo_number, 2);
+        assert!(
+            game.circles.iter().all(|c| !c.hit && !c.missed),
+            "approach-window objects should still be live"
+        );
+        assert_eq!(game.mode, PlayMode::Map);
+        assert!(game.note_queue.is_empty(), "endless patterns must not mix in");
     }
 }

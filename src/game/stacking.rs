@@ -101,6 +101,7 @@ mod tests {
             missed: false,
             stack_height: 0,
             combo_color: 0,
+            combo_number: 1,
         }
     }
 

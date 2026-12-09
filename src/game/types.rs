@@ -139,6 +139,8 @@ pub struct HitCircle {
     pub missed: bool,
     pub stack_height: i32,
     pub combo_color: usize,
+    /// 1-based combo index drawn on the hitcircle (resets on new combo).
+    pub combo_number: u32,
 }
 
 #[derive(Clone, Debug)]
