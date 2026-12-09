@@ -88,7 +88,7 @@ impl OsuIdleApp {
         // Pass 2: hitcircle body / overlay / combo number (later objects on top).
         for oi in 0..order_len {
             let idx = self.playfield_order[oi];
-            let (center, combo, hit, missed, hit_at, expire_at, combo_number) = {
+            let (center, combo, hit, missed, hit_at, combo_number) = {
                 let c = &self.game.circles[idx];
                 (
                     self.game.to_screen(c.x, c.y),
@@ -96,23 +96,21 @@ impl OsuIdleApp {
                     c.hit,
                     c.missed,
                     c.hit_at,
-                    c.expire_at,
                     c.combo_number,
                 )
             };
 
-            if hit || missed {
-                let end = if hit { hit_at } else { expire_at };
-                let age = ((now - end) / 240.0).clamp(0.0, 1.0) as f32;
+            if missed {
+                // Instant disappear — miss icon is drawn via judgment popup (hit0).
+                continue;
+            }
+            if hit {
+                let age = ((now - hit_at) / 240.0).clamp(0.0, 1.0) as f32;
                 if age >= 1.0 {
                     continue;
                 }
                 let alpha = ((1.0 - age) * 255.0) as u8;
-                let scale = if hit {
-                    1.0 + age * 0.4
-                } else {
-                    1.0 - age * 0.12
-                };
+                let scale = 1.0 + age * 0.4;
                 self.draw_circle_layers(
                     painter,
                     skin,
@@ -161,25 +159,6 @@ impl OsuIdleApp {
                     ),
                 ),
             );
-        }
-
-        if !reduced {
-            for p in &self.game.particles {
-                let age = ((now - p.born) / p.life).clamp(0.0, 1.0) as f32;
-                let x = p.x + p.vx * age * (p.life as f32 / 1000.0);
-                let y = p.y + p.vy * age * (p.life as f32 / 1000.0) + age * age * 40.0;
-                let center = self.game.to_screen(x, y);
-                painter.circle_filled(
-                    center,
-                    p.size * (1.0 - age * 0.5) * self.game.scale.max(0.5),
-                    Color32::from_rgba_unmultiplied(
-                        p.color[0],
-                        p.color[1],
-                        p.color[2],
-                        ((1.0 - age) * 255.0) as u8,
-                    ),
-                );
-            }
         }
 
         for p in &self.game.popups {

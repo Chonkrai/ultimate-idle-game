@@ -19,8 +19,13 @@ pub enum PatternKind {
 #[derive(Clone, Debug)]
 pub struct ScheduledNote {
     pub hit_at: f64,
+    /// Unstacked map position.
+    pub base_x: f32,
+    pub base_y: f32,
+    /// Display position (stack offset baked by `bake_queue_stacks`).
     pub x: f32,
     pub y: f32,
+    pub stack_height: i32,
     #[allow(dead_code)]
     pub kind: PatternKind,
 }
@@ -301,8 +306,11 @@ pub fn schedule_next_pattern(
         let (x, y) = positions[i];
         out.push_back(ScheduledNote {
             hit_at: grid + off * beat,
+            base_x: x,
+            base_y: y,
             x,
             y,
+            stack_height: 0,
             kind,
         });
     }

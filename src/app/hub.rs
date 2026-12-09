@@ -1,5 +1,5 @@
 use eframe::egui;
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::beatmap::library::LibrarySort;
 use crate::beatmap::mirror::{spawn_download, spawn_search, MirrorJobKind};
@@ -310,6 +310,7 @@ impl OsuIdleApp {
                                 stars,
                                 length_ms,
                                 key,
+                                bg_path,
                             ) = {
                                 let e = &self.library.entries[idx];
                                 (
@@ -320,26 +321,77 @@ impl OsuIdleApp {
                                     e.map.star_rating,
                                     e.map.length_ms,
                                     e.key.clone(),
+                                    e.map.background_path(),
                                 )
                             };
+                            if let Some(path) = bg_path {
+                                self.request_library_thumb(&key, path);
+                            }
                             let selected = self.selected_local == Some(idx);
                             let gate = self.game.map_gate_info(&key, stars);
                             let len = format_length(length_ms);
+                            let thumb = self.library_thumbs.get(&key).cloned();
 
-                            let frame = if selected {
-                                theme::glass_frame_selected()
+                            let row_h = ROW_HEIGHT - 6.0;
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_h),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter_at(row_rect);
+                            let radius = 12.0;
+                            if let Some(tex) = thumb.as_ref() {
+                                // Lazer-style: map BG fills the panel, then darken for text.
+                                painter.image(
+                                    tex.id(),
+                                    row_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                                painter.rect_filled(
+                                    row_rect,
+                                    radius,
+                                    Color32::from_rgba_unmultiplied(
+                                        6,
+                                        8,
+                                        14,
+                                        if selected { 150 } else { 185 },
+                                    ),
+                                );
                             } else {
-                                theme::glass_frame()
+                                painter.rect_filled(
+                                    row_rect,
+                                    radius,
+                                    if selected {
+                                        Color32::from_rgba_unmultiplied(0x0E, 0x22, 0x28, 230)
+                                    } else {
+                                        theme::GLASS_FILL
+                                    },
+                                );
+                            }
+                            let stroke = if selected {
+                                Stroke::new(1.5_f32, theme::ACCENT_RING)
+                            } else {
+                                Stroke::new(1.0_f32, theme::GLASS_EDGE)
                             };
+                            painter.rect_stroke(
+                                row_rect,
+                                radius,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
 
-                            let response = frame.show(ui, |ui| {
+                            let mut play_clicked = false;
+                            let mut unlock_clicked = false;
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(row_rect.shrink2(Vec2::new(12.0, 8.0))),
+                                |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
                                                 RichText::new(format!("{artist} — {title}"))
-                                                .size(theme::FONT_BODY)
-                                                .strong()
-                                                .color(if selected { TEXT } else { TEXT_DIM }),
+                                                    .size(theme::FONT_BODY)
+                                                    .strong()
+                                                    .color(if selected { TEXT } else { TEXT_DIM }),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
@@ -366,9 +418,7 @@ impl OsuIdleApp {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
                                                 if gate.unlocked {
                                                     if primary_button(ui, "Play").clicked() {
-                                                        let map =
-                                                            self.library.entries[idx].map.clone();
-                                                        self.play_map(ctx, map);
+                                                        play_clicked = true;
                                                     }
                                                 } else {
                                                     let can = self.game.save.pp >= gate.unlock_cost;
@@ -382,29 +432,29 @@ impl OsuIdleApp {
                                                         )
                                                         .clicked()
                                                         {
-                                                            if self.game.try_unlock_map(
-                                                                &key,
-                                                                stars,
-                                                            ) {
-                                                                self.status =
-                                                                    format!("Unlocked {title}");
-                                                            } else {
-                                                                self.status =
-                                                                    "Not enough PP to unlock"
-                                                                        .into();
-                                                            }
+                                                            unlock_clicked = true;
                                                         }
                                                     });
                                                 }
                                             },
                                         );
                                     });
-                                })
-                                .response;
+                                },
+                            );
 
-                            if response.clicked() {
+                            if play_clicked {
+                                let map = self.library.entries[idx].map.clone();
+                                self.play_map(ctx, map);
+                            } else if unlock_clicked {
+                                if self.game.try_unlock_map(&key, stars) {
+                                    self.status = format!("Unlocked {title}");
+                                } else {
+                                    self.status = "Not enough PP to unlock".into();
+                                }
+                            } else if row_resp.clicked() {
                                 self.selected_local = Some(idx);
                             }
+                            ui.add_space(4.0);
                         }
                     });
                 }

@@ -1,6 +1,9 @@
 //! osu!-like hitcircle stacking (lazer v6+ style, circles only).
 
+use std::collections::VecDeque;
+
 use super::balance::{STACK_DISTANCE, STACK_LENIENCY};
+use super::patterns::ScheduledNote;
 use super::types::HitCircle;
 
 /// Apply stack heights to circles that share nearly-identical positions
@@ -57,36 +60,116 @@ fn apply_offset(c: &mut HitCircle, cs: f32) {
     c.y = c.base_y + oy;
 }
 
-/// Recompute stacking for the active (not yet resolved) subset + any recently
-/// spawned peers that still share the time window. Call after spawning.
-pub fn restack_active(circles: &mut [HitCircle], preempt_ms: f64, cs: f32) {
-    // Only stack unresolved objects; keep resolved ones visually frozen.
-    let mut active: Vec<usize> = circles
+/// Bake stack offsets into the endless note queue and any active circles that
+/// have **not** entered their approach window yet. Already-visible circles are
+/// never moved (esports-stable positions).
+pub fn bake_queue_stacks(
+    queue: &mut VecDeque<ScheduledNote>,
+    circles: &mut [HitCircle],
+    preempt_ms: f64,
+    cs: f32,
+    now: f64,
+) {
+    let mut unappeared: Vec<usize> = circles
         .iter()
         .enumerate()
-        .filter(|(_, c)| !c.hit && !c.missed)
+        .filter(|(_, c)| !c.hit && !c.missed && c.hit_at - preempt_ms > now)
         .map(|(i, _)| i)
         .collect();
-    active.sort_by(|&a, &b| {
+
+    if unappeared.is_empty() && queue.is_empty() {
+        return;
+    }
+
+    unappeared.sort_by(|&a, &b| {
         circles[a]
             .hit_at
             .partial_cmp(&circles[b].hit_at)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then(circles[a].id.cmp(&circles[b].id))
     });
 
-    let mut tmp: Vec<HitCircle> = active.iter().map(|&i| circles[i].clone()).collect();
-    apply_stacking(&mut tmp, preempt_ms, cs);
-    for (k, &i) in active.iter().enumerate() {
-        circles[i].stack_height = tmp[k].stack_height;
-        circles[i].x = tmp[k].x;
-        circles[i].y = tmp[k].y;
+    // tmp layout: [unappeared circles...][queue notes...] — both time-ordered groups
+    // merged by sorting with a source tag so we can write back.
+    #[derive(Clone, Copy)]
+    enum Src {
+        Circle(usize),
+        Queue(usize),
+    }
+
+    let mut tmp: Vec<HitCircle> = Vec::with_capacity(unappeared.len() + queue.len());
+    let mut src: Vec<Src> = Vec::with_capacity(unappeared.len() + queue.len());
+
+    for &i in &unappeared {
+        let c = &circles[i];
+        tmp.push(HitCircle {
+            id: c.id,
+            base_x: c.base_x,
+            base_y: c.base_y,
+            x: c.base_x,
+            y: c.base_y,
+            hit_at: c.hit_at,
+            expire_at: c.expire_at,
+            hit: false,
+            missed: false,
+            stack_height: 0,
+            combo_color: c.combo_color,
+            combo_number: c.combo_number,
+        });
+        src.push(Src::Circle(i));
+    }
+    for (qi, note) in queue.iter().enumerate() {
+        tmp.push(HitCircle {
+            id: 1_000_000 + qi as u64,
+            base_x: note.base_x,
+            base_y: note.base_y,
+            x: note.base_x,
+            y: note.base_y,
+            hit_at: note.hit_at,
+            expire_at: note.hit_at,
+            hit: false,
+            missed: false,
+            stack_height: 0,
+            combo_color: 0,
+            combo_number: 1,
+        });
+        src.push(Src::Queue(qi));
+    }
+
+    let mut order: Vec<usize> = (0..tmp.len()).collect();
+    order.sort_by(|&a, &b| {
+        tmp[a]
+            .hit_at
+            .partial_cmp(&tmp[b].hit_at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(tmp[a].id.cmp(&tmp[b].id))
+    });
+    let mut sorted: Vec<HitCircle> = order.iter().map(|&i| tmp[i].clone()).collect();
+    let sorted_src: Vec<Src> = order.iter().map(|&i| src[i]).collect();
+    apply_stacking(&mut sorted, preempt_ms, cs);
+
+    for (c, s) in sorted.into_iter().zip(sorted_src) {
+        match s {
+            Src::Circle(i) => {
+                circles[i].stack_height = c.stack_height;
+                circles[i].x = c.x;
+                circles[i].y = c.y;
+            }
+            Src::Queue(qi) => {
+                if let Some(note) = queue.get_mut(qi) {
+                    note.stack_height = c.stack_height;
+                    note.x = c.x;
+                    note.y = c.y;
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::balance::{FIXED_CS, stack_offset_osu};
+    use crate::game::balance::{stack_offset_osu, FIXED_CS};
 
     fn circle(id: u64, x: f32, y: f32, hit_at: f64) -> HitCircle {
         HitCircle {
@@ -119,7 +202,6 @@ mod tests {
         assert_eq!(cs[2].stack_height, 0);
         let (ox, _) = stack_offset_osu(2, FIXED_CS);
         assert!((cs[0].x - (100.0 + ox)).abs() < 0.01);
-        // Later note stays at base; earlier notes shift up-left — no identical positions.
         assert!((cs[0].x - cs[2].x).abs() > 1.0);
         assert!((cs[1].x - cs[2].x).abs() > 0.5);
     }
@@ -138,7 +220,7 @@ mod tests {
 
     #[test]
     fn outside_stack_threshold_no_stack() {
-        let preempt = 600.0; // threshold = 420ms
+        let preempt = 600.0;
         let mut cs = vec![
             circle(1, 100.0, 100.0, 1000.0),
             circle(2, 100.0, 100.0, 1600.0),
@@ -146,5 +228,28 @@ mod tests {
         apply_stacking(&mut cs, preempt, FIXED_CS);
         assert_eq!(cs[0].stack_height, 0);
         assert_eq!(cs[1].stack_height, 0);
+    }
+
+    #[test]
+    fn bake_does_not_move_already_visible_circles() {
+        let preempt = 600.0;
+        let now = 500.0; // circle 1 already visible (hit_at - preempt = 400)
+        let mut circles = vec![circle(1, 100.0, 100.0, 1000.0)];
+        circles[0].x = 100.0;
+        circles[0].y = 100.0;
+        let mut queue = VecDeque::from(vec![ScheduledNote {
+            hit_at: 1100.0,
+            base_x: 100.0,
+            base_y: 100.0,
+            x: 100.0,
+            y: 100.0,
+            stack_height: 0,
+            kind: crate::game::patterns::PatternKind::Single,
+        }]);
+        bake_queue_stacks(&mut queue, &mut circles, preempt, FIXED_CS, now);
+        assert!(
+            (circles[0].x - 100.0).abs() < 0.01 && (circles[0].y - 100.0).abs() < 0.01,
+            "visible circle must stay put"
+        );
     }
 }

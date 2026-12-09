@@ -5,6 +5,7 @@ mod playfield;
 mod results;
 mod util;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -27,7 +28,9 @@ use crate::ui::theme::{self, MUTED};
 use crate::ui::widgets::primary_button;
 
 use keybinds::BindAction;
-use util::{decode_background_image, upload_background_texture};
+use util::{
+    decode_background_image, decode_library_thumb, upload_background_texture, upload_library_thumb,
+};
 
 #[derive(Clone, Debug)]
 enum Screen {
@@ -114,6 +117,10 @@ pub struct OsuIdleApp {
     bg_load_rx: Option<mpsc::Receiver<Option<ColorImage>>>,
     /// Throttle mirror progress string rebuilds.
     last_mirror_progress_bytes: u64,
+    /// Lazer-style song-select row backgrounds (keyed by map key).
+    library_thumbs: HashMap<String, TextureHandle>,
+    library_thumb_loading: HashSet<String>,
+    library_thumb_rx: Vec<(String, mpsc::Receiver<Option<ColorImage>>)>,
 }
 
 impl Default for OsuIdleApp {
@@ -165,6 +172,9 @@ impl Default for OsuIdleApp {
             playfield_order: Vec::with_capacity(32),
             bg_load_rx: None,
             last_mirror_progress_bytes: 0,
+            library_thumbs: HashMap::new(),
+            library_thumb_loading: HashSet::new(),
+            library_thumb_rx: Vec::new(),
         }
     }
 }
@@ -427,6 +437,41 @@ impl OsuIdleApp {
         }
     }
 
+    /// Kick a tiny BG decode for song-select rows (lazer-style panel art).
+    pub(crate) fn request_library_thumb(&mut self, key: &str, path: PathBuf) {
+        if self.library_thumbs.contains_key(key) || self.library_thumb_loading.contains(key) {
+            return;
+        }
+        self.library_thumb_loading.insert(key.to_string());
+        let (tx, rx) = mpsc::channel();
+        self.library_thumb_rx.push((key.to_string(), rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_library_thumb(&path));
+        });
+    }
+
+    fn poll_library_thumbs(&mut self, ctx: &egui::Context) {
+        let pending = std::mem::take(&mut self.library_thumb_rx);
+        let mut still = Vec::with_capacity(pending.len());
+        for (key, rx) in pending {
+            match rx.try_recv() {
+                Ok(Some(image)) => {
+                    self.library_thumb_loading.remove(&key);
+                    let tex = upload_library_thumb(ctx, &key, image);
+                    self.library_thumbs.insert(key, tex);
+                }
+                Ok(None) => {
+                    self.library_thumb_loading.remove(&key);
+                }
+                Err(mpsc::TryRecvError::Empty) => still.push((key, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.library_thumb_loading.remove(&key);
+                }
+            }
+        }
+        self.library_thumb_rx = still;
+    }
+
     fn tick_offset_calibrator(&mut self, ctx: &egui::Context) {
         if !self.offset_cal.active {
             return;
@@ -497,6 +542,7 @@ impl eframe::App for OsuIdleApp {
         self.game.window_focused = focused;
         self.poll_mirror_job(ctx);
         self.poll_background_load(ctx);
+        self.poll_library_thumbs(ctx);
 
         // Start delayed audio after AudioLeadIn.
         if matches!(self.screen, Screen::Playing)

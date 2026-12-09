@@ -165,18 +165,6 @@ pub struct Burst {
 }
 
 #[derive(Clone, Debug)]
-pub struct Particle {
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub born: f64,
-    pub life: f64,
-    pub color: [u8; 4],
-    pub size: f32,
-}
-
-#[derive(Clone, Debug)]
 pub struct UpgradeDef {
     pub id: UpgradeId,
     pub name: &'static str,

@@ -21,9 +21,9 @@ use super::save::{
     buy_auto_upgrade, buy_upgrade, can_buy, can_buy_auto, can_prestige, compute_offline,
     do_prestige, load_save, persist_save, persist_save_blocking,
 };
-use super::stacking::restack_active;
+use super::stacking::{apply_stacking, bake_queue_stacks};
 use super::types::{
-    Burst, Grade, HitCircle, Judgment, MapRecord, MapResults, OfflineSummary, Particle, Popup,
+    Burst, Grade, HitCircle, Judgment, MapRecord, MapResults, OfflineSummary, Popup,
     PrestigeRank, SaveData, UpgradeId,
 };
 
@@ -35,10 +35,10 @@ pub enum PlayMode {
 
 pub struct MapSession {
     pub map: Beatmap,
-    pub object_index: usize,
-    pub combo_color: usize,
-    /// 1-based combo serial for hitcircle numbers (resets on new_combo).
-    pub combo_serial: u32,
+    /// Prebuilt playable circles with stacking baked in — never restacked mid-play.
+    pending: Vec<HitCircle>,
+    /// Next index into `pending` to reveal when its approach window opens.
+    next_spawn: usize,
     pub map_hits300: u64,
     pub map_hits100: u64,
     pub map_hits50: u64,
@@ -58,6 +58,14 @@ impl MapSession {
             self.map_misses,
         )
     }
+
+    pub fn playable_total(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn judged_count(&self) -> usize {
+        (self.map_hits300 + self.map_hits100 + self.map_hits50 + self.map_misses) as usize
+    }
 }
 
 pub struct Game {
@@ -65,7 +73,6 @@ pub struct Game {
     pub circles: Vec<HitCircle>,
     pub popups: Vec<Popup>,
     pub bursts: Vec<Burst>,
-    pub particles: Vec<Particle>,
     pub cursor_x: f32,
     pub cursor_y: f32,
     pub cursor_in_field: bool,
@@ -154,7 +161,6 @@ impl Game {
             circles: Vec::new(),
             popups: Vec::new(),
             bursts: Vec::new(),
-            particles: Vec::new(),
             cursor_x: PLAYFIELD_W * 0.5,
             cursor_y: PLAYFIELD_H * 0.5,
             cursor_in_field: false,
@@ -297,15 +303,57 @@ impl Game {
         self.circles.clear();
         self.popups.clear();
         self.bursts.clear();
-        self.particles.clear();
         self.cursor_trail.clear();
         self.save.combo = 0;
         self.auto_live = AutoLiveStats::default();
+
+        // Bake every playable object + stacking once up front so visible notes never move.
+        let ap = preempt_ms_from_ar(map.ar as f64);
+        let windows = hit_windows_for_od(map.od as f64);
+        let cs = map.cs;
+        let mut pending = Vec::with_capacity(map.hit_objects.len());
+        let mut combo_color = 0usize;
+        let mut combo_serial = 0u32;
+        let mut next_id = self.next_id;
+        for obj in &map.hit_objects {
+            if obj.new_combo {
+                combo_color = (combo_color + 1) % 5;
+                combo_serial = 0;
+            }
+            let playable = matches!(
+                obj.kind,
+                crate::beatmap::HitObjectKind::Circle | crate::beatmap::HitObjectKind::SliderHead
+            );
+            if !playable {
+                continue;
+            }
+            combo_serial = combo_serial.saturating_add(1).max(1);
+            let x = obj.x.clamp(0.0, PLAYFIELD_W);
+            let y = obj.y.clamp(0.0, PLAYFIELD_H);
+            let hit_at = obj.time_ms;
+            pending.push(HitCircle {
+                id: next_id,
+                base_x: x,
+                base_y: y,
+                x,
+                y,
+                hit_at,
+                expire_at: hit_at + windows.miss,
+                hit: false,
+                missed: false,
+                stack_height: 0,
+                combo_color,
+                combo_number: combo_serial,
+            });
+            next_id += 1;
+        }
+        self.next_id = next_id;
+        apply_stacking(&mut pending, ap, cs);
+
         self.map_session = Some(MapSession {
             map,
-            object_index: 0,
-            combo_color: 0,
-            combo_serial: 0,
+            pending,
+            next_spawn: 0,
             map_hits300: 0,
             map_hits100: 0,
             map_hits50: 0,
@@ -353,8 +401,11 @@ impl Game {
         self.miss_scratch = missed;
         self.miss_scratch.clear();
         self.circles.retain(|c| {
-            if c.hit || c.missed {
-                now - if c.hit { c.hit_at } else { c.expire_at } < 400.0
+            if c.missed {
+                // Miss circle is gone instantly; keep a brief slot only for bookkeeping.
+                now - c.expire_at < 50.0
+            } else if c.hit {
+                now - c.hit_at < 400.0
             } else {
                 true
             }
@@ -390,7 +441,6 @@ impl Game {
 
         self.popups.retain(|p| now - p.born < p.life);
         self.bursts.retain(|b| now - b.born < b.life);
-        self.particles.retain(|p| now - p.born < p.life);
 
         let cutoff = now - 2000.0;
         self.recent_pp.retain(|(t, _)| *t >= cutoff);
@@ -448,7 +498,10 @@ impl Game {
             );
         }
 
-        let mut spawned = false;
+        // Stack upcoming queue notes (+ not-yet-visible actives) before anything appears,
+        // so later siblings never shove an on-screen circle.
+        bake_queue_stacks(&mut self.note_queue, &mut self.circles, ap, FIXED_CS, now);
+
         while !self.note_queue.is_empty()
             && self.active_count() < MAX_ACTIVE_CIRCLES
             && self.note_queue[0].hit_at - ap <= now
@@ -462,25 +515,21 @@ impl Game {
             let color = self.seq.combo_color;
             self.seq.combo_serial = self.seq.combo_serial.saturating_add(1).max(1);
             let combo_number = self.seq.combo_serial;
+            // x/y already include stack offset from bake_queue_stacks.
             self.circles.push(HitCircle {
                 id,
-                base_x: note.x,
-                base_y: note.y,
+                base_x: note.base_x,
+                base_y: note.base_y,
                 x: note.x,
                 y: note.y,
                 hit_at: note.hit_at,
                 expire_at: note.hit_at + windows.miss,
                 hit: false,
                 missed: false,
-                stack_height: 0,
+                stack_height: note.stack_height,
                 combo_color: color,
                 combo_number,
             });
-            spawned = true;
-        }
-
-        if spawned {
-            restack_active(&mut self.circles, ap, FIXED_CS);
         }
     }
 
@@ -493,65 +542,18 @@ impl Game {
         }
 
         let ap = preempt_ms_from_ar(session.map.ar as f64);
-        let windows = hit_windows_for_od(session.map.od as f64);
-        let cs = session.map.cs;
 
-        let mut spawned = false;
-        // No active-cap delay: spawn every playable object as soon as it enters
-        // the approach window so timing matches the .osu from the first note.
-        while session.object_index < session.map.hit_objects.len() {
-            let obj = &session.map.hit_objects[session.object_index];
-            let hit_at = obj.time_ms;
+        // Reveal pre-stacked circles as their approach windows open — positions are frozen.
+        while session.next_spawn < session.pending.len() {
+            let hit_at = session.pending[session.next_spawn].hit_at;
             if hit_at - ap > now + 50.0 {
                 break;
             }
-
-            if obj.new_combo {
-                session.combo_color = (session.combo_color + 1) % 5;
-                session.combo_serial = 0;
-            }
-
-            // Exact map mode: only real tap objects (circles + slider heads).
-            // Do not inject synthetic slider tails / spinner midpoints / endless patterns.
-            let playable = matches!(
-                obj.kind,
-                crate::beatmap::HitObjectKind::Circle | crate::beatmap::HitObjectKind::SliderHead
-            );
-            if !playable {
-                session.object_index += 1;
-                continue;
-            }
-
-            session.combo_serial = session.combo_serial.saturating_add(1).max(1);
-            let color = session.combo_color;
-            let combo_number = session.combo_serial;
-            let id = self.next_id;
-            self.next_id += 1;
-            let x = obj.x.clamp(0.0, PLAYFIELD_W);
-            let y = obj.y.clamp(0.0, PLAYFIELD_H);
-            self.circles.push(HitCircle {
-                id,
-                base_x: x,
-                base_y: y,
-                x,
-                y,
-                hit_at,
-                expire_at: hit_at + windows.miss,
-                hit: false,
-                missed: false,
-                stack_height: 0,
-                combo_color: color,
-                combo_number,
-            });
-            session.object_index += 1;
-            spawned = true;
+            self.circles.push(session.pending[session.next_spawn].clone());
+            session.next_spawn += 1;
         }
 
-        if spawned {
-            restack_active(&mut self.circles, ap, cs);
-        }
-
-        let done_spawning = session.object_index >= session.map.hit_objects.len();
+        let done_spawning = session.next_spawn >= session.pending.len();
         let none_active = self.circles.iter().all(|c| c.hit || c.missed);
         if done_spawning && none_active {
             session.finished = true;
@@ -910,19 +912,29 @@ impl Game {
         } else {
             780.0
         };
+        // Misses sit on the circle center (hit0 icon); hits float slightly above.
+        let (px, py, scale) = if judgment == Judgment::Miss {
+            (circle.x, circle.y, 1.35)
+        } else {
+            (
+                circle.x,
+                circle.y - 18.0,
+                match judgment {
+                    Judgment::Perfect => 1.35,
+                    Judgment::Good => 1.15,
+                    Judgment::Ok => 1.0,
+                    Judgment::Miss => 1.05,
+                },
+            )
+        };
         self.popups.push(Popup {
-            x: circle.x,
-            y: circle.y - 18.0,
+            x: px,
+            y: py,
             text: judgment.label().into(),
             color,
             born: now,
             life,
-            scale: match judgment {
-                Judgment::Perfect => 1.35,
-                Judgment::Good => 1.15,
-                Judgment::Ok => 1.0,
-                Judgment::Miss => 1.05,
-            },
+            scale,
         });
         if gained > 0.0 {
             self.popups.push(Popup {
@@ -935,39 +947,16 @@ impl Game {
                 scale: 0.8,
             });
         }
-        self.bursts.push(Burst {
-            x: circle.x,
-            y: circle.y,
-            color,
-            born: now,
-            life: if judgment == Judgment::Miss {
-                320.0
-            } else {
-                420.0
-            },
-            radius: self.visual_radius_osu_current(),
-        });
-        if !self.save.settings.reduced_motion && judgment != Judgment::Miss {
-            let n = match judgment {
-                Judgment::Perfect => 12,
-                Judgment::Good => 8,
-                _ => 5,
-            };
-            for i in 0..n {
-                let ang = std::f32::consts::TAU * i as f32 / n as f32
-                    + self.rng.gen_range(-0.2..0.2);
-                let spd = self.rng.gen_range(50.0..140.0);
-                self.particles.push(Particle {
-                    x: circle.x,
-                    y: circle.y,
-                    vx: ang.cos() * spd,
-                    vy: ang.sin() * spd,
-                    born: now,
-                    life: 480.0,
-                    color,
-                    size: self.rng.gen_range(2.0..4.5),
-                });
-            }
+        // Hit ring only — no particle spray (keeps feel closer to stable/lazer).
+        if judgment != Judgment::Miss {
+            self.bursts.push(Burst {
+                x: circle.x,
+                y: circle.y,
+                color,
+                born: now,
+                life: 420.0,
+                radius: self.visual_radius_osu_current(),
+            });
         }
     }
 
@@ -1045,7 +1034,6 @@ impl Game {
             self.circles.clear();
             self.popups.clear();
             self.bursts.clear();
-            self.particles.clear();
             self.note_queue.clear();
             self.seq = SequencerState::default();
             self.map_session = None;
@@ -1383,5 +1371,55 @@ SliderMultiplier:1.4
         );
         assert_eq!(game.mode, PlayMode::Map);
         assert!(game.note_queue.is_empty(), "endless patterns must not mix in");
+    }
+
+    #[test]
+    fn map_stack_positions_frozen_after_first_appear() {
+        use crate::beatmap::parse::parse_osu_str;
+        use std::path::Path;
+
+        const SAMPLE: &str = r#"
+osu file format v14
+[General]
+AudioFilename: x.mp3
+AudioLeadIn: 0
+[Metadata]
+Title:Stack
+Artist:A
+Creator:t
+Version:x
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:5
+SliderMultiplier:1.4
+[TimingPoints]
+0,500,4,2,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+100,100,1100,1,0,0:0:0:0:
+100,100,1200,1,0,0:0:0:0:
+"#;
+        let map = parse_osu_str(SAMPLE, Path::new("stack.osu")).unwrap();
+        let mut game = Game::new();
+        game.start_map(map);
+        // AR5 preempt 1200: note@1000 appears at -200. Stay before note@1100 (-100).
+        game.update(16.0, -160.0);
+        assert_eq!(game.circles.len(), 1);
+        let first_pos = (game.circles[0].x, game.circles[0].y);
+        // Later stack siblings enter approach — first note must not jump.
+        game.update(16.0, 0.0);
+        assert!(game.circles.len() >= 2);
+        assert!(
+            (game.circles[0].x - first_pos.0).abs() < 0.01
+                && (game.circles[0].y - first_pos.1).abs() < 0.01,
+            "visible note moved after siblings spawned"
+        );
+        // Stacked earliest note should already be offset from base at first appear.
+        assert!(
+            (first_pos.0 - 100.0).abs() > 0.5 || (first_pos.1 - 100.0).abs() > 0.5,
+            "earliest stack note should be pre-offset before appear"
+        );
     }
 }

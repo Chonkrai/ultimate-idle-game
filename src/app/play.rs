@@ -85,19 +85,14 @@ impl OsuIdleApp {
                     StrokeKind::Inside,
                 );
 
-                if !self.paused {
-                    // Raw pointer → osu! coords anywhere in the window (no smoothing).
-                    // OS cursor is hidden for the whole viewport; skin cursor always follows.
-                    if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                        let (ox, oy) = self.game.to_osu(pos);
-                        self.game.cursor_x = ox;
-                        self.game.cursor_y = oy;
-                        self.game.cursor_in_field = play.contains(pos);
-                    }
-                    // Key / click hits are handled in App::update via poll_hit_input
-                    // (high-res Instant → map clock) before the simulation step.
-                    let _ = response;
+                // Cursor keeps tracking while paused (menu open); hits stay gated in poll_hit_input.
+                if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+                    let (ox, oy) = self.game.to_osu(pos);
+                    self.game.cursor_x = ox;
+                    self.game.cursor_y = oy;
+                    self.game.cursor_in_field = play.contains(pos);
                 }
+                let _ = response;
 
                 self.draw_playfield(&painter, play, now);
                 self.draw_play_hud_overlay(&painter, play, now);
@@ -181,12 +176,8 @@ impl OsuIdleApp {
         };
 
         let (progress_label, progress_frac) = if let Some(s) = &self.game.map_session {
-            let total = s.map.hit_objects.len().max(1);
-            let done = s
-                .object_index
-                .min(total)
-                .saturating_sub(self.game.circles.iter().filter(|c| !c.hit && !c.missed).count());
-            let done = done.min(total);
+            let total = s.playable_total().max(1);
+            let done = s.judged_count().min(total);
             let frac = done as f32 / total as f32;
             (format!("{done} / {total}"), frac)
         } else {

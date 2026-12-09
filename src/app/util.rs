@@ -32,16 +32,26 @@ pub(crate) fn upgrade_effect_blurb(id: UpgradeId, level: u32) -> String {
 
 /// Longest edge cap for map backgrounds uploaded to GPU (avoids multi‑MB decode hitch + VRAM).
 const MAX_BG_EDGE: u32 = 1600;
+/// Song-select row thumbnails — small enough for many concurrent uploads.
+const MAX_THUMB_EDGE: u32 = 320;
 
 /// Decode + downscale on a worker; returns None if the file cannot be opened.
 pub(crate) fn decode_background_image(path: &std::path::Path) -> Option<ColorImage> {
+    decode_image_capped(path, MAX_BG_EDGE)
+}
+
+pub(crate) fn decode_library_thumb(path: &std::path::Path) -> Option<ColorImage> {
+    decode_image_capped(path, MAX_THUMB_EDGE)
+}
+
+fn decode_image_capped(path: &std::path::Path, max_edge: u32) -> Option<ColorImage> {
     let img = image::open(path).ok()?.into_rgba8();
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return None;
     }
-    let img = if w.max(h) > MAX_BG_EDGE {
-        image::imageops::thumbnail(&img, MAX_BG_EDGE, MAX_BG_EDGE)
+    let img = if w.max(h) > max_edge {
+        image::imageops::thumbnail(&img, max_edge, max_edge)
     } else {
         img
     };
@@ -54,6 +64,18 @@ pub(crate) fn upload_background_texture(
     image: ColorImage,
 ) -> TextureHandle {
     ctx.load_texture("map_bg", image, TextureOptions::LINEAR)
+}
+
+pub(crate) fn upload_library_thumb(
+    ctx: &egui::Context,
+    key: &str,
+    image: ColorImage,
+) -> TextureHandle {
+    ctx.load_texture(
+        format!("lib_thumb_{key}"),
+        image,
+        TextureOptions::LINEAR,
+    )
 }
 
 pub(crate) fn format_length(ms: f64) -> String {
