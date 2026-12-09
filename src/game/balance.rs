@@ -36,9 +36,27 @@ pub const CURSOR_EXPAND_FACTOR: f32 = 1.15;
 /// Prevents a yellow-skin cursor from washing the whole window if scale units go wrong.
 pub const CURSOR_MAX_PLAYFIELD_FRAC: f32 = 0.22;
 
+/// Absolute screen-pixel ceiling (points) — belt-and-suspenders vs degenerate layouts.
+pub const CURSOR_ABS_MAX_PX: f32 = 160.0;
+
 /// osu! stable: r = 54.4 − 4.48 × CS (osu!pixels)
 pub fn cs_radius_osu(cs: f32) -> f32 {
     54.4 - 4.48 * cs
+}
+
+/// Playfield scale implied by a laid-out play rect size (authoritative for sprite sizing).
+pub fn playfield_scale_from_size(play_w: f32, play_h: f32) -> f32 {
+    let sx = if play_w > 1.0 {
+        play_w / PLAYFIELD_W
+    } else {
+        1.0
+    };
+    let sy = if play_h > 1.0 {
+        play_h / PLAYFIELD_H
+    } else {
+        1.0
+    };
+    sx.min(sy).clamp(0.05, 8.0)
 }
 
 /// Screen-pixel diameter for the skin cursor.
@@ -46,18 +64,23 @@ pub fn cs_radius_osu(cs: f32) -> f32 {
 /// Always CURSOR_DIAMETER_OSU × playfield_scale, with optional CursorExpand pulse,
 /// then clamped so a mis-scaled playfield cannot blow the sprite up to window size
 /// (BEBY Yellow Cursor's opaque core would otherwise read as a solid neon wash).
+///
+/// Pass the scale derived from the *same* play rect used for drawing so the first
+/// frame cannot use a stale / unsettled `Game::scale`.
 pub fn cursor_diameter_screen(
     playfield_scale: f32,
     play_short_side: f32,
     pressed: bool,
     cursor_expand: bool,
 ) -> f32 {
-    let scale = playfield_scale.max(0.0);
+    let scale = playfield_scale.clamp(0.05, 8.0);
     let mut d = CURSOR_DIAMETER_OSU * scale;
     if pressed && cursor_expand {
         d *= CURSOR_EXPAND_FACTOR;
     }
-    let max_d = (play_short_side * CURSOR_MAX_PLAYFIELD_FRAC).max(8.0);
+    let max_d = (play_short_side * CURSOR_MAX_PLAYFIELD_FRAC)
+        .max(8.0)
+        .min(CURSOR_ABS_MAX_PX);
     d.clamp(8.0, max_d)
 }
 
@@ -319,11 +342,15 @@ mod tests {
 
     #[test]
     fn cursor_diameter_never_washes_playfield() {
-        // Even with an absurd playfield_scale, hard-cap to a fraction of the playfield.
+        // Even with an absurd playfield_scale, hard-cap to a fraction of the playfield
+        // and an absolute pixel ceiling (BEBY yellow core must never fill the window).
         let play_short = 900.0;
         let d = cursor_diameter_screen(200.0, play_short, true, true);
         assert!(d <= play_short * CURSOR_MAX_PLAYFIELD_FRAC + 0.01);
+        assert!(d <= CURSOR_ABS_MAX_PX + 0.01);
         assert!(d >= 8.0);
+        let from_rect = playfield_scale_from_size(1024.0, 768.0);
+        assert!((from_rect - 2.0).abs() < 0.01);
 
         let trail = cursor_trail_diameter_screen(d, 1.0);
         assert!(trail < d);
