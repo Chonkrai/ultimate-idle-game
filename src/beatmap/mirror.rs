@@ -25,7 +25,7 @@ pub struct MirrorConfig {
 impl Default for MirrorConfig {
     fn default() -> Self {
         Self {
-            user_agent: "osu-idle/0.3 (+https://github.com/Chonkrai/ultimate-idle-game)".into(),
+            user_agent: "osu-idle/0.3.1 (+https://github.com/Chonkrai/ultimate-idle-game)".into(),
             search_url:
                 "https://mirror.hinamizawa.ai/api/v1/hinai/search?query={query}&mode=0&status=1&amount={amount}"
                     .into(),
