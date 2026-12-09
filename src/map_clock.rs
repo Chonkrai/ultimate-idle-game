@@ -4,8 +4,8 @@
 //! audio file). `AudioLeadIn` is silence *before* that timeline begins.
 //!
 //! During lead-in we drive time from the wall clock (negative…0). Once audio is
-//! playing we prefer the sink position; if the sink stalls we fall back to wall
-//! elapsed so gameplay never freezes.
+//! started we realign the wall anchor to that instant, prefer the sink position
+//! once it is advancing, and never jump backward (no early “catch-up” drift).
 
 use crate::music::MusicPlayer;
 
@@ -15,6 +15,8 @@ pub struct MapClock {
     session_wall_ms: f64,
     lead_in_ms: f64,
     audio_started: bool,
+    /// True once sink position has been accepted as the timeline source.
+    audio_locked: bool,
     /// Last authoritative gameplay time (ms on audio timeline).
     last_now_ms: f64,
     /// Accumulated wall time spent paused (ms).
@@ -29,6 +31,7 @@ impl MapClock {
             session_wall_ms: wall_now_ms,
             lead_in_ms: lead_in_ms.max(0.0),
             audio_started: false,
+            audio_locked: false,
             last_now_ms: -lead_in_ms.max(0.0),
             paused_total_ms: 0.0,
             paused_at_wall_ms: None,
@@ -60,8 +63,18 @@ impl MapClock {
         !self.audio_started && self.since_session(wall_now_ms) >= self.lead_in_ms
     }
 
-    pub fn mark_audio_started(&mut self) {
+    /// Call immediately after `play_file` returns (or fails). Realigns the wall
+    /// anchor so timeline t=0 matches “audio start now”, cancelling decode/open delay.
+    pub fn mark_audio_started(&mut self, wall_now_ms: f64) {
         self.audio_started = true;
+        self.audio_locked = false;
+        // session_wall + lead_in + paused == wall_now  ⇒  wall_on_timeline == 0
+        let live_pause = self
+            .paused_at_wall_ms
+            .map(|at| (wall_now_ms - at).max(0.0))
+            .unwrap_or(0.0);
+        self.session_wall_ms =
+            wall_now_ms - self.lead_in_ms - self.paused_total_ms - live_pause;
         self.last_now_ms = 0.0;
     }
 
@@ -79,23 +92,29 @@ impl MapClock {
         let wall_on_timeline = since - self.lead_in_ms;
         let audio = music.position_ms();
 
-        // Sink stalled / failed: keep moving with wall so objects don't freeze.
-        // When not playing (failed start), still advance on wall — pause is handled by the caller.
-        let raw = if music.playing && audio < 1.0 && wall_on_timeline > 400.0 {
+        let raw = if !music.playing {
             wall_on_timeline
-        } else if music.playing {
-            // Prefer audio clock; if it lags wall by a huge amount, ease toward wall
-            // only when audio is clearly stuck (not normal decode jitter).
-            if wall_on_timeline - audio > 1500.0 && audio < wall_on_timeline * 0.25 {
+        } else if self.audio_locked {
+            // Stay on sink once locked. Only fall back if the sink clearly dies.
+            if audio < 1.0 && wall_on_timeline > 1_000.0 {
                 wall_on_timeline
             } else {
                 audio
             }
+        } else if audio >= 15.0 {
+            // Sink is advancing — lock onto it.
+            self.audio_locked = true;
+            audio
         } else {
+            // Sink still at ~0 after open/decode: keep wall (realigned at start).
             wall_on_timeline
         };
 
-        let t = raw - audio_offset_ms;
+        let mut t = raw - audio_offset_ms;
+        // Never jump backward more than a tiny jitter allowance (prevents catch-up snaps).
+        if self.last_now_ms > 0.0 && t < self.last_now_ms - 35.0 {
+            t = self.last_now_ms;
+        }
         self.last_now_ms = t;
         t
     }
@@ -113,12 +132,18 @@ impl MapClock {
         }
         let wall_on_timeline = since - self.lead_in_ms;
         let audio = music.position_ms();
-        let raw = if music.playing && audio >= 1.0 {
+        let raw = if music.playing && (self.audio_locked || audio >= 15.0) {
             audio
         } else {
             wall_on_timeline
         };
-        raw - audio_offset_ms
+        let t = raw - audio_offset_ms;
+        // Match now_ms monotonicity for hit presses.
+        if self.last_now_ms > 0.0 && t < self.last_now_ms - 35.0 {
+            self.last_now_ms
+        } else {
+            t
+        }
     }
 
     pub fn last_now_ms(&self) -> f64 {
@@ -138,14 +163,14 @@ mod tests {
         assert!(t < 0.0, "expected negative during lead-in, got {t}");
         assert!(clock.should_start_audio(1_500.0));
         assert!(!clock.should_start_audio(1_400.0));
-        clock.mark_audio_started();
+        clock.mark_audio_started(1_500.0);
         assert!((clock.last_now_ms() - 0.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn audio_offset_shifts_timeline() {
         let mut clock = MapClock::start(0.0, 0.0);
-        clock.mark_audio_started();
+        clock.mark_audio_started(0.0);
         let music = MusicPlayer::new();
         // No sink → wall path; offset 50 → gameplay time is 50 ms earlier.
         let t = clock.now_ms(200.0, &music, 50.0);
@@ -171,7 +196,7 @@ mod tests {
     #[test]
     fn pause_after_audio_keeps_last_now_stable() {
         let mut clock = MapClock::start(0.0, 0.0);
-        clock.mark_audio_started();
+        clock.mark_audio_started(0.0);
         let music = MusicPlayer::new();
         // No sink → wall path before pause.
         let t0 = clock.now_ms(500.0, &music, 0.0);
@@ -188,5 +213,31 @@ mod tests {
         );
         let t2 = clock.now_ms(2_250.0, &music, 0.0);
         assert!((t2 - 750.0).abs() < 0.01, "got {t2}");
+    }
+
+    #[test]
+    fn mark_audio_started_realigns_after_blocking_open() {
+        let mut clock = MapClock::start(0.0, 0.0);
+        let music = MusicPlayer::new();
+        // Simulate play_file blocking for 250 ms before mark.
+        clock.mark_audio_started(250.0);
+        let t = clock.now_ms(250.0, &music, 0.0);
+        assert!(
+            t.abs() < 0.01,
+            "timeline should be ~0 right after delayed audio start, got {t}"
+        );
+        let t2 = clock.now_ms(450.0, &music, 0.0);
+        assert!((t2 - 200.0).abs() < 0.01, "got {t2}");
+    }
+
+    #[test]
+    fn timeline_does_not_jump_backward() {
+        let mut clock = MapClock::start(0.0, 0.0);
+        clock.mark_audio_started(0.0);
+        let music = MusicPlayer::new();
+        let t0 = clock.now_ms(300.0, &music, 0.0);
+        // Even if a stale read would go backward, clock stays monotonic.
+        let t1 = clock.now_ms(100.0, &music, 0.0);
+        assert!(t1 + 0.01 >= t0 - 35.0, "jumped backward: {t0} -> {t1}");
     }
 }

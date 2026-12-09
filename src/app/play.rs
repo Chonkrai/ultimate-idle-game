@@ -312,14 +312,17 @@ impl OsuIdleApp {
                 match self.music.play_file(&map.audio_path()) {
                     Ok(()) => {
                         if let Some(c) = self.map_clock.as_mut() {
-                            c.mark_audio_started();
+                            // Re-read wall after play_file (may have blocked on decode).
+                            let after = ctx.input(|i| i.time) * 1000.0;
+                            c.mark_audio_started(after);
                         }
                         self.last_time = 0.0;
                     }
                     Err(e) => {
                         self.status = format!("Audio: {e}");
                         if let Some(c) = self.map_clock.as_mut() {
-                            c.mark_audio_started();
+                            let after = ctx.input(|i| i.time) * 1000.0;
+                            c.mark_audio_started(after);
                         }
                         self.last_time = 0.0;
                     }

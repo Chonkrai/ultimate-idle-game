@@ -454,12 +454,15 @@ impl eframe::App for OsuIdleApp {
                         match self.music.play_file(&map.audio_path()) {
                             Ok(()) => {
                                 self.music.set_volume(self.game.save.settings.music_volume);
-                                clock.mark_audio_started();
+                                // wall_now may be stale if play_file blocked; re-sample.
+                                let after = ctx.input(|i| i.time) * 1000.0;
+                                clock.mark_audio_started(after);
                                 self.last_time = 0.0;
                             }
                             Err(e) => {
                                 self.status = format!("Audio: {e}");
-                                clock.mark_audio_started();
+                                let after = ctx.input(|i| i.time) * 1000.0;
+                                clock.mark_audio_started(after);
                                 self.last_time = 0.0;
                             }
                         }
